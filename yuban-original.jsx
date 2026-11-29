@@ -28,7 +28,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.335 · compact-reference-captions";
+const APP_VERSION = "v5.336 · contextual-numeric-reference-alignment";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7379,23 +7379,78 @@ const groupWordStrategySubtitles = (cues,index) => {
     return changed?result:cues;
 };
 
-// Comparison keys are separate from source offsets and display text. Keep
-// diacritics, joining controls and numeric signs/units; discard typography only.
+const CJK_SUBTITLE_DIGITS = '〇一二三四五六七八九';
+const CJK_SUBTITLE_PLACES = {十:10n,百:100n,千:1000n};
+const CJK_SUBTITLE_SECTIONS = {万:10000n,萬:10000n,億:100000000n,亿:100000000n,兆:1000000000000n};
+const CJK_SUBTITLE_COUNTER = /^(?:[\p{Zs}\t]*)(?:か月|ヶ月|箇月|時間|ページ|[年日月時分秒度回人名個枚本冊匹羽頭杯台件階歳才円元点番]|[%％])/u;
+const parseCjkSubtitleInteger = text => {
+    const digit = char => char==='零' ? 0 : CJK_SUBTITLE_DIGITS.indexOf(char);
+    if([...text].every(char=>digit(char)>=0))return [...text].map(digit).join('');
+    let total=0n, section=0n, place=10000n, sectionPlace=null, pending=null, zero=false;
+    for(const char of text){
+        const value=digit(char),small=CJK_SUBTITLE_PLACES[char],large=CJK_SUBTITLE_SECTIONS[char];
+        if(value===0){
+            if(pending!==null || zero || place===10n || (section===0n && total===0n))return null;
+            zero=true;
+        }else if(value>0){
+            if(pending!==null)return null;
+            pending=BigInt(value);
+        }else if(small){
+            if(small>=place || (zero && (pending===null || small*10n>=place)))return null;
+            section+=(pending ?? 1n)*small;
+            place=small;pending=null;zero=false;
+        }else if(large){
+            if(sectionPlace!==null && (large>=sectionPlace || (section===0n && pending===null)))return null;
+            if(zero && pending===null || pending!==null && place>10n && place<10000n && !zero)return null;
+            total+=(section+(pending ?? 0n) || 1n)*large;
+            section=0n;place=10000n;sectionPlace=large;pending=null;zero=false;
+        }else return null;
+    }
+    // Abbreviations such as 二百五 admit more than one value in context.
+    if(zero && pending===null || pending!==null && !zero && (place>10n && place<10000n || section===0n && sectionPlace!==null))return null;
+    return String(total+section+(pending ?? 0n));
+};
+const normalizeSubtitleDecimalDigits = value => value.replace(/\p{Nd}/gu,char=>{
+    if(char<='9')return char;
+    const point=char.codePointAt(0);
+    let first=point;
+    // Unicode decimal sets occur in consecutive runs of ten code points.
+    while(/\p{Nd}/u.test(String.fromCodePoint(first-1)))first--;
+    return String((point-first)%10);
+});
+
+// Comparison keys retain source offsets, signs, separators, and units.
+// Han numeral conversion is limited to explicit quantity or ordinal contexts.
 const normalizeSubtitleUnicode = text => {
+    text=String(text || '');
     const units=[];
     const unspaced=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
     let pendingSpace=false;
-    for(const match of String(text || '').matchAll(/\P{M}\p{M}*|\p{M}+/gu)) {
-        const value=match[0].normalize('NFKC').toLowerCase();
+    const hanNumeral=/^[〇零一二三四五六七八九十百千万萬億亿兆]+$/u;
+    const spans=[...text.matchAll(/[〇零一二三四五六七八九十百千万萬億亿兆]+|\P{M}\p{M}*|\p{M}+/gu)];
+    const cjkValue = (part,start) => {
+        if(!hanNumeral.test(part))return null;
+        const before=text.slice(0,start),after=text.slice(start+part.length);
+        return !/[\p{N}〇零一二三四五六七八九十百千万萬億亿兆]$/u.test(before.slice(-2)) &&
+            (/第[\p{Zs}\t]*$/u.test(before) || CJK_SUBTITLE_COUNTER.test(after)) ? parseCjkSubtitleInteger(part) : null;
+    };
+    for(let i=0;i<spans.length;i++){
+        const match=spans[i],number=cjkValue(match[0],match.index);
+        const value=number ?? normalizeSubtitleDecimalDigits(match[0].normalize('NFKC').toLowerCase());
         if(/^\s+$/u.test(value)){pendingSpace=true;continue;}
         const start=match.index,end=start+match[0].length;
-        const numericPunctuation=/^[.,:*/٫٬]$/u.test(value) && /\p{N}$/u.test(text.slice(0,start)) && /^\p{N}/u.test(text.slice(end));
-        const signed=/^[+−-]$/u.test(value) && /^\p{N}/u.test(text.slice(end));
+        const arithmetic=/^[.,:*/٫٬]$/u.test(value),sign=/^[+−-]$/u.test(value);
+        const next=spans[i+1],nextNumeric=(arithmetic || sign) && next &&
+            (/^\p{N}/u.test(next[0].normalize('NFKC')) || cjkValue(next[0],next.index)!==null);
+        const numericPunctuation=arithmetic && /\p{N}$/u.test(text.slice(Math.max(0,start-2),start)) && nextNumeric;
+        const signed=sign && nextNumeric;
         if(!/[\p{L}\p{M}\p{N}\u200c\u200d]/u.test(value) && !numericPunctuation && !signed && !/^[%٪‰]$/u.test(value))continue;
         const previous=units.at(-1);
         if(pendingSpace && previous && /[\p{L}\p{M}\p{N}]$/u.test(previous.key) && /^[\p{L}\p{M}\p{N}]/u.test(value) && !unspaced.test(previous.key+value))
             units.push({key:' ',start:previous.end,end:start});
-        units.push({key:value,start,end});pendingSpace=false;
+        if(number!==null || !hanNumeral.test(match[0]))units.push({key:value,start,end});
+        else for(const [offset,key] of Array.from(value).entries())units.push({key,start:start+offset,end:start+offset+1});
+        pendingSpace=false;
     }
     return {key:units.map(unit=>unit.key).join(''),units};
 };
@@ -7596,6 +7651,15 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         const candidates=[],seenSpans=new Set();
         const insideWord=(left,right)=>left && right && !unspaced.test(left+right) &&
             /[\p{L}\p{M}\p{N}]$/u.test(left) && /^[\p{L}\p{M}\p{N}]/u.test(right);
+        const cutsNumber=at=>{
+            const before=offsets[at-1],after=offsets[at];
+            if(!before || !after || before.sourceLine!==after.sourceLine || before.end!==after.start)return false;
+            const left=sequence[at-1],right=sequence[at];
+            // Separators and signs present in the comparison key carry numeric
+            // meaning. A shorter cue may not start or end inside that value.
+            return (/[0-9]/u.test(right) && /[.,:*/٫٬+−-]/u.test(left)) ||
+                (/[0-9]/u.test(left) && /[.,:*/٫٬%٪‰]/u.test(right));
+        };
         const endsAtSentenceBoundaries=(first,last)=>{
             const prefix=lineTexts.get(first.sourceLine).slice(0,first.start).replace(/[\s\p{Ps}\p{Pi}"']+$/u,'');
             const suffix=lineTexts.get(last.sourceLine).slice(last.end).replace(/^[\s\p{Pe}\p{Pf}"']+/u,'');
@@ -7608,6 +7672,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             const end=start+key.length,first=offsets[start],last=offsets[end-1],spanKey=`${start}:${end}`;
             if(!first || !last || (after.length && start!==afterIndex) || (before.length && end!==beforeIndex))continue;
             if(seenSpans.has(spanKey))continue;
+            if(cutsNumber(start) || cutsNumber(end))continue;
             if(insideWord(sequence[start-1],sequence[start]) && offsets[start-1]?.sourceLine===first.sourceLine && offsets[start-1]?.end===first.start)continue;
             if(insideWord(sequence[end-1],sequence[end]) && offsets[end]?.sourceLine===last.sourceLine && last.end===offsets[end]?.start)continue;
             // Do not match only half a compatibility ligature or surrogate pair.

@@ -19,6 +19,51 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         assert.equal(result.trusted,false);assert.equal(result.raw,raw);
         assert.equal(engine(reference+'\n'+reference).resolve({text:raw}).reason,'ambiguous');
     });
+    test('numeric spelling folds equal values and keeps units, conflicting values and nonnumeric words distinct: '+file,()=>{
+        const key=api.normalizeSubtitleUnicode;
+        const equivalents=[
+            ['もう一度聞いてください','もう１度　聞いてください'],
+            ['十二本買いました','１２本買いました'],
+            ['ミーティングは二千二十六年です','ミーティングは２０２６年です'],
+            ['一万二千三百四十五人が参加','12345人が参加'],
+            ['第二百零五回','第205回'],
+            ['قابلت ١٢ شخصًا','قابلت 12 شخصًا'],
+            ['यह १२ वर्ष पुराना है।','यह 12 वर्ष पुराना है।']
+        ];
+        for(const [spoken,printed] of equivalents){
+            assert.equal(key(spoken).key,key(printed).key,spoken);
+            const result=engine(printed).resolve({text:spoken});
+            assert.equal(result.aligned,true,JSON.stringify(result));
+            assert.equal(result.trusted,true);
+            assert.equal(result.text,printed);
+        }
+        for(const [a,b] of [['一度','2度'],['十二本','21本'],['二度','2回'],['二百五本','205本'],['二百五本','250本'],
+            ['一緒に出発','1緒に出発'],['千葉に行きます','1000葉に行きます'],['−一度','1度'],['1.5度','15度'],['1:05','105'],['رقم ١٢','رقم ٢١']]){
+            assert.notEqual(key(a).key,key(b).key,a+' '+b);
+        }
+        for(const ref of ['−一度聞いてください','12度聞いてください','3.2度聞いてください']){
+            const raw=ref.startsWith('−')?'1度聞いてください':'2度聞いてください';
+            assert.notEqual(engine(ref).resolve({text:raw}).trusted,true,ref+' must not match a numeric suffix');
+        }
+    });
+    test('a verified preceding range consumes the greeting and the next timed cue matches only the remainder: '+file,()=>{
+        const ref='「みなさん、聞いてください」\n\n先生が　言いました。\n\n「みなさん、もう１度　聞いてください」\n\n日本語の　授業が　終わりました。';
+        const resolver=engine(ref);
+        const previous={text:'みなさん聞いてください 先生が言いましたみなさん',start:58.17,end:65.90};
+        const cue={text:'もう一度聞いてください',start:65.90,end:69.43};
+        const next={text:'日本語の授業が終わりました',start:69.43,end:75.16};
+        const prior=resolver.resolve(previous);
+        assert.equal(prior.ranges.at(-1).text,'みなさん');
+        const result=resolver.resolveWithNeighbours(cue,previous,next,{sourceLine:prior.ranges.at(-1).sourceLine,sequential:true});
+        assert.equal(result.alignmentMethod,'unicode_exact');
+        assert.equal(result.ranges.length,1);
+        assert.equal(result.ranges[0].start,prior.ranges.at(-1).end+1,'starts after the already mapped words and comma');
+        assert.equal(result.ranges[0].text,'もう１度　聞いてください');
+        assert.equal(api.applySubtitleReferencePreference(result).text,'もう１度　聞いてください」');
+        assert.deepEqual([previous.end,cue.start,cue.end,next.start],[65.90,65.90,69.43,69.43]);
+        const wrong=resolver.resolveWithNeighbours({...cue,text:'もう二度聞いてください'},previous,next);
+        assert.notEqual(wrong.trusted,true);
+    });
     test('actual NHK subtitle has both a date error and a kana counter difference: '+file,()=>{
         const ref='今年8月、ネパールと中国の国境の近くで、大きい土石流が起こってから、26日で3か月になりました。';
         const raw='今年8月 、ネパールと中国の国境の近くで 、大きい土石流が起こってから 、今日で3ヶ月になりました 。';
