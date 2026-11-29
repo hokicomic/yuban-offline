@@ -36,7 +36,33 @@ export const renderStudyNoteMarkdown = source => markdown.render(source);
 
 let clipboardConverter;
 export const studyNoteClipboardToMarkdown = (source, document = globalThis.document) => {
-    if (!document || !/<(?:h[1-6]|[ou]l|pre|code|blockquote|table|strong|b|em|i|a|s|del|hr)(?=[\s>/])/iu.test(source)) return '';
+    if (!document || !source) return '';
+    const template = document.createElement('template');
+    template.innerHTML = source;
+    const content = template.content || template;
+    // Chrome can copy bold and headings as styled spans or generic blocks.
+    for (const element of content.querySelectorAll('[style],[role="heading"]')) {
+        if (!/^(?:SPAN|P|DIV)$/u.test(element.tagName) || element.closest('pre,code')) continue;
+        const weight = element.style.fontWeight;
+        const bold = /^(?:bold|bolder)$/iu.test(weight) || Number(weight) >= 600;
+        const italic = /^(?:italic|oblique)/iu.test(element.style.fontStyle);
+        const heading = element.getAttribute('role') === 'heading';
+        if (heading) {
+            const level = Number(element.getAttribute('aria-level'));
+            const replacement = document.createElement(Number.isInteger(level) && level>=1 && level<=6?'h'+level:'h2');
+            while(element.firstChild)replacement.appendChild(element.firstChild);
+            element.parentNode.replaceChild(replacement,element);
+        } else if (bold || italic) {
+            let wrapper = element;
+            for (const tag of [bold && 'strong',italic && 'em'].filter(Boolean)) {
+                const formatted = document.createElement(tag);
+                while(wrapper.firstChild)formatted.appendChild(wrapper.firstChild);
+                wrapper.appendChild(formatted);
+                wrapper = formatted;
+            }
+        }
+    }
+    if (!content.querySelector('h1,h2,h3,h4,h5,h6,ol,ul,pre,code,blockquote,table,strong,b,em,i,a,s,del,hr')) return '';
     if (!clipboardConverter) {
         clipboardConverter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-' });
         clipboardConverter.use(gfm);
@@ -46,9 +72,7 @@ export const studyNoteClipboardToMarkdown = (source, document = globalThis.docum
             replacement: (_content, node) => clipboardConverter.escape(node.getAttribute('alt') || '')
         });
     }
-    const template = document.createElement('template');
-    template.innerHTML = source;
-    return clipboardConverter.turndown(template.content || template);
+    return clipboardConverter.turndown(content);
 };
 
 export const STUDY_NOTE_MARKDOWN_STYLE = `

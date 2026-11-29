@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.341 · study-note-auto-links";
+const APP_VERSION = "v5.342 · study-note-paste-format";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11029,15 +11029,17 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
     const pasteFormatted=event=>{
         if(event.currentTarget.readOnly)return;
         const html=event.clipboardData?.getData('text/html');
-        if(!html)return;
+        const plain=event.clipboardData?.getData('text/plain');
+        if(!html && !plain)return;
         let markdown;
-        try{markdown=studyNoteClipboardToMarkdown(html);}catch(_){return;}
-        if(!markdown)return;
+        try{if(html)markdown=studyNoteClipboardToMarkdown(html);}catch(_){}
+        const value=markdown || plain;
+        if(!value)return;
         const field=event.currentTarget,start=field.selectionStart,end=field.selectionEnd;
         event.preventDefault();
-        changeText(note.text.slice(0,start)+markdown+note.text.slice(end),'已貼上保留格式的內容。');
+        changeText(note.text.slice(0,start)+value+note.text.slice(end),markdown?'已貼上保留格式的內容。':'已貼上剪貼簿文字。可用來源回答的「複製」按鈕取得 Markdown。');
         field.ownerDocument.defaultView?.requestAnimationFrame(()=>{
-            if(editorRef.current===field)field.setSelectionRange(start+markdown.length,start+markdown.length);
+            if(editorRef.current===field)field.setSelectionRange(start+value.length,start+value.length);
         });
     };
     const save=async()=>{

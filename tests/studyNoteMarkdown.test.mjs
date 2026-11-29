@@ -49,5 +49,11 @@ test('formatted browser clipboard input round-trips headings, tables and code bl
     assert.match(renderStudyNoteMarkdown(text),/<td><em>值<\/em><\/td>/u);
     assert.match(text,/```js\nlet x = 1;/u);
     assert.doesNotMatch(text,/hidden_script/u);
+    const styled=studyNoteClipboardToMarkdown('<div role="heading" aria-level="3">全文翻譯</div><p><span style="font-weight: 700">今と昔</span></p><ul><li>洋服</li></ul><hr>',dom);
+    const rendered=renderStudyNoteMarkdown(styled);
+    assert.match(rendered,/<h3>全文翻譯<\/h3>/u);
+    assert.match(rendered,/<strong>今と昔<\/strong>/u);
+    assert.match(rendered,/<li>洋服<\/li>/u);
+    assert.match(rendered,/<hr>/u);
     assert.equal(studyNoteClipboardToMarkdown('<span>plain text</span>',dom),'');
 });
