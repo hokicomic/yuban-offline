@@ -10,6 +10,13 @@ const start=standalone.indexOf('// BEGIN bundled study note Markdown');
 const end=standalone.indexOf('// END bundled study note Markdown');
 const embedded=vm.runInNewContext(standalone.slice(start,end)+'\nYubanStudyNoteMarkdown');
 for(const [name,render] of [['web',renderStudyNoteMarkdown], ['Canvas',embedded.renderStudyNoteMarkdown]]){
+    test('bare Chrome highlight URLs stay clickable with their full text fragment in '+name,()=>{
+        const url='https://chatgpt.com/c/example#:~:text=ChatGPT%20%E8%AA%AA-,%E4%B8%80,-%E4%BB%8A';
+        const html=render(url);
+        assert.ok(html.includes('href="'+url+'" target="_blank" rel="noopener noreferrer"'));
+        assert.doesNotMatch(render('`'+url+'`'),/<a\s/u);
+        assert.doesNotMatch(render('javascript:alert(1) example.com'),/<a\s/u);
+    });
     test('study note Markdown supports structured multilingual content and escapes imported HTML in '+name,()=>{
         const fixture=[
             '## 學習メモ', '', '- **單字**', '  - *العربية*', '- [x] 完成', '',

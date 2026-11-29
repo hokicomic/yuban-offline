@@ -3,7 +3,8 @@ import MarkdownIt from 'markdown-it';
 import TurndownService from 'turndown/lib/turndown.browser.cjs.js';
 import { gfm } from 'turndown-plugin-gfm';
 
-const markdown = new MarkdownIt({ html: false, breaks: true });
+const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true });
+markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
 markdown.validateLink = href => /^(?:https?:\/\/|mailto:)/iu.test(href);
 markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
     tokens[index].attrSet('target', '_blank');
