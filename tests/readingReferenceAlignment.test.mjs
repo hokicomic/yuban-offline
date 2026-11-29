@@ -113,6 +113,47 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   assert.equal(timed[0].sourceCues[0],first);assert.equal(timed[0].sourceCues[1],tail);
   assert.equal(timed[1],next);
  });
+ test('the three original short dialogue cues find their own reference ranges and keep their timestamps: '+file,async()=>{
+  const ref='｜雨《あめ》ですか？｜飴《あめ》ですか？\n\n｜箸《はし》を　ください。\n\n｜橋《はし》ですか？\n\nいいえ、｜箸《はし》です。｜箸《はし》を　ください。\n\nきれいな｜花《はな》ですね。';
+  const cues=[
+   {text:'雨ですか雨ですか',start:1.9,end:5.1},
+   {text:'橋をください',start:5.4,end:6.7},
+   {text:'橋ですか言いえ橋です橋をください',start:7.15,end:12.2},
+   {text:'きれいな花ですね',start:12.8,end:15}
+  ];
+  const document=ruby.parseRubyDocument('[原文]\n'+ref),index=api.buildKnowledgeOriginalSearchIndex(document.text);
+  const timed=practiceTimeline(cues,index);
+  assert.deepEqual(timed,cues);
+  const expected=['雨ですか？飴ですか？','箸を　ください。','橋ですか？\n\nいいえ、箸です。箸を　ください。'];
+  for(const [i,text] of expected.entries()){
+   // The browser computes a profile for the current cue and its neighbors.
+   const profile=await api.prepareSubtitleReadingProfile(index,document,timed.slice(Math.max(0,i-1),i+2),tokenizer);
+   const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+   if(i===1){
+    assert.equal(resolver.resolve(timed[i],{sourceLine:3}).reason,'ambiguous','a line hint alone cannot choose a repeated homophone');
+   }
+   const result=resolver.resolveWithNeighbours(timed[i],timed[i-1],timed[i+1]);
+   assert.equal(result.aligned,true,JSON.stringify(result));
+   assert.equal(result.ranges[0].sourceLine,1+i*2);
+   assert.ok(result.reviewDifferences.length>0);
+   assert.equal(api.applySubtitleReferencePreference(result).text,text);
+   const accepted=api.applySubtitleReferencePreference(result,new Set(result.reviewDifferences.map(item=>item.signature)));
+   assert.equal(accepted.text,text);assert.equal(accepted.reviewDifferences.length,0);
+   assert.equal(timed[i],cues[i]);
+  }
+ });
+ test('short provider matches require a full boundary and do not rely on a Japanese-specific rule: '+file,()=>{
+  const cue={text:'前面有何'},plain='前面有河。';
+  const span=base=>({base,start:3,end:4,reading:'hé'});
+  const run=(ref,offset=0)=>{
+   const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref);
+   const profile={fold:value=>value,cueReadings:new Map([[cue.text,[span('何')]]]),
+    referenceReadings:new Map([[1,[{...span('河'),start:3+offset,end:4+offset}]]])};
+   return api.createSubtitleReferenceResolver({...index,readingProfile:profile}).resolve(cue);
+  };
+  assert.equal(api.applySubtitleReferencePreference(run(plain)).text,plain);
+  assert.notEqual(run('大家說前面有河可以走。',3).aligned,true,'an internal phrase by itself is insufficient');
+ });
  test('homophones locate for review but negation, dates and repeated locations stay protected: '+file,async()=>{
   const ref='おばあさんは川へ｜洗濯《せんたく》に行きました。';
   const raw='おばあさんは川へ選択に行きました';

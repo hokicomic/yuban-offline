@@ -28,7 +28,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.330 · source-timed-reference-subtitles";
+const APP_VERSION = "v5.331 · short-reading-context";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7544,7 +7544,10 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
     };
     return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false}={})=>{
         const query=normalize(raw,profile?.cueReadings.get(raw)).key;
-        if(!query || (Array.from(query).length<4 && !after.length && !before.length))return {reason:'short_without_adjacent_context'};
+        const queryLength=Array.from(query).length;
+        if(!query || (queryLength<4 && !after.length && !before.length))return {reason:'short_without_adjacent_context'};
+        const shortReading=Boolean(profile && queryLength<12);
+        if(shortReading && Array.from(normalizeSubtitleUnicode(raw).key).length<4)return {reason:'insufficient_reading_context'};
         let afterIndex=after.length?boundary(after.at(-1),true):-1,beforeIndex=before.length?boundary(before[0],false):-1;
         if((after.length && afterIndex<0)||(before.length && beforeIndex<0))return {reason:'invalid_adjacent_boundary'};
         if(afterIndex>=0){while(offsets[afterIndex+1]?.end===offsets[afterIndex]?.end && offsets[afterIndex+1]?.sourceLine===offsets[afterIndex]?.sourceLine)afterIndex++;afterIndex++;while(sequence[afterIndex]===' ')afterIndex++;}
@@ -7552,6 +7555,12 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         const candidates=[];
         const insideWord=(left,right)=>left && right && !unspaced.test(left+right) &&
             /[\p{L}\p{M}\p{N}]$/u.test(left) && /^[\p{L}\p{M}\p{N}]/u.test(right);
+        const endsAtSentenceBoundaries=(first,last)=>{
+            const prefix=lineTexts.get(first.sourceLine).slice(0,first.start).replace(/[\s\p{Ps}\p{Pi}"']+$/u,'');
+            const suffix=lineTexts.get(last.sourceLine).slice(last.end).replace(/^[\s\p{Pe}\p{Pf}"']+/u,'');
+            return (!prefix || /\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(prefix)) &&
+                (!suffix || /^\p{Sentence_Terminal}/u.test(suffix));
+        };
 
         for(let start=sequence.indexOf(query);start>=0;start=sequence.indexOf(query,start+1)) {
             const end=start+query.length,first=offsets[start],last=offsets[end-1];
@@ -7561,6 +7570,9 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             // Do not match only half a compatibility ligature or surrogate pair.
             if(offsets[start-1]?.sourceLine===first.sourceLine && offsets[start-1]?.start===first.start)continue;
             if(offsets[end]?.sourceLine===last.sourceLine && offsets[end]?.end===last.end)continue;
+            // A short homophone may match inside unrelated prose. Require
+            // the complete spoken span and an actual text boundary at each end.
+            if(shortReading && !endsAtSentenceBoundaries(first,last))continue;
             if(sequential && sourceLine>=0 && (first.sourceLine<sourceLine-1 || first.sourceLine>sourceLine+48))continue;
             const ranges=[];
             for(let i=start;i<end;i++) {
@@ -7661,13 +7673,13 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(nearby.length>1)return {reason:'ambiguous',candidateCount:nearby.length,candidates:nearby};
         }
         let best=candidates;
-        if(best.length>1 && sourceLine>=0){const local=best.filter(item=>item.ranges.some(range=>Math.abs(range.sourceLine-sourceLine)<=4));if(local.length===1)best=local;}
+        if(!shortReading && best.length>1 && sourceLine>=0){const local=best.filter(item=>item.ranges.some(range=>Math.abs(range.sourceLine-sourceLine)<=4));if(local.length===1)best=local;}
         if(best.length!==1)return best.length?{reason:'ambiguous',candidateCount:best.length,candidates:best}:{reason:'no_unicode_alignment'};
         const selected=best[0];
         const reference=cleanSubtitleMarkdown(getSubtitleReferenceSentenceText(selected.ranges,lineTexts));
         if(profile) {
             const differences=getSubtitleSpanDifferences(raw,reference);
-            if(!differences || differences.agreement<0.65 || query.length<12)return {reason:'insufficient_reading_context'};
+            if(!differences || differences.agreement<0.65)return {reason:'insufficient_reading_context'};
             const reviewDifferences=differences.edits.map(edit=>({side:'difference',text:`${edit.from || '缺字'} → ${edit.to || '刪除'}`,signature:JSON.stringify(['reading-context',selected.ranges,edit]),edit}));
             return {text:raw,aligned:true,trusted:!reviewDifferences.length,changed:false,edits:[],ranges:selected.ranges,referenceText:reference,
                 alignmentMethod:'reading_context',reviewDifferences,boundaryOmissions:[]};
