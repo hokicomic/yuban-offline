@@ -2,6 +2,30 @@
 importScripts('./assets/kuromoji/kuromoji.js');
 let tokenizer,loading;
 const cache=new Map();
+const findSpacedInflections=(text,analyzer)=>{
+ const gapPattern=/(?<=\p{Script=Han})[ \u3000]+(?=\p{Script=Hiragana})/gu;
+ const gaps=[...text.matchAll(gapPattern)];
+ if(!gaps.length)return [];
+ const compact=text.replace(gapPattern,'');
+ const offsets=[0];for(const ch of compact)offsets.push(offsets.at(-1)+ch.length);
+ const rawOffset=(offset,afterGap)=>{
+  let shift=0;
+  for(const gap of gaps){
+   const at=gap.index-shift;
+   if(at>offset || (at===offset && !afterGap))break;
+   shift+=gap[0].length;
+  }
+  return offset+shift;
+ };
+ return analyzer.tokenize(compact).flatMap(token=>{
+  // Only join an inflected token when the dictionary actually identifies one.
+  if(!['動詞','形容詞'].includes(token.pos) || !token.reading)return [];
+  const at=offsets[token.word_position-1],start=rawOffset(at,true),end=rawOffset(at+token.surface_form.length,false);
+  const surface_form=text.slice(start,end);
+  if(!/^\S*\p{Script=Han}[ \u3000]+\p{Script=Hiragana}+$/u.test(surface_form))return [];
+  return [{...token,surface_form,word_position:start+1,wholeCandidate:true}];
+ });
+};
 // Whole lexical entries are retrieved from the installed dictionary, never
 // a list of example-specific replacements. Proper names cannot repair a
 // common numeric/counter phrase merely because their kanji happen to match.
@@ -38,7 +62,7 @@ const enrichJapaneseReadingTokens=(text,analyzer)=>{
    unresolved.push({surface_form:base,word_position:start+1,reading:'',unresolvedCompound:true});
   i=last+1;
  }
- return [...tokens,...additions,...unresolved];
+ return [...tokens,...additions,...findSpacedInflections(text,analyzer),...unresolved];
 };
 self.onmessage=async event=>{
  const {id,text}=event.data;

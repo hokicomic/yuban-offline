@@ -85,6 +85,7 @@ function mapAlignedRuby(text, document, ranges) {
   if(!ambiguous && match!==null)mapping.set(a[i].offset,b[match].offset);
  }
  const quantityPrefix=(value,start)=>value.slice(0,start).match(/[0-9０-９]+[かカヶケ箇]?$/u)?.[0].normalize('NFKC').replace(/[かカヶケ箇]$/u,'') || '';
+ const followingKana=(value,end)=>value.slice(end).match(/^[ \u3000]*(\p{Script=Hiragana})/u)?.[1];
  return document.annotations.flatMap(item=>{
   const start=mapping.get(item.start);
   if(start===undefined || text.slice(start,start+item.base.length)!==item.base) return [];
@@ -92,16 +93,21 @@ function mapAlignedRuby(text, document, ranges) {
   for(const ch of item.base){if(mapping.get(item.start+delta)!==start+delta)return [];delta+=ch.length;}
   // A retained counter kanji may now belong to a different word (26日 → 今日).
   if(quantityPrefix(document.text,item.start)!==quantityPrefix(text,start))return [];
+  // An unchanged kanji can start a different inflection after a cue edit.
+  // Reuse the reading only if it does not duplicate newly adjacent kana.
+  const after=followingKana(text,start+item.base.length);
+  if(/\p{Script=Han}$/u.test(item.base) && after && after!==followingKana(document.text,item.end) &&
+     toHiragana(item.reading).endsWith(after))return [];
   return [{...item,start,end:start+item.base.length,source:'original',origin:'aligned'}];
  });
 }
 
 function trimDictionaryOkurigana(item) {
  const kana=/^[\p{Script=Hiragana}\p{Script=Katakana}ー]+/u;
- const trailing=/[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
+ const trailing=/[ \u3000]*[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
  const lead=item.base.match(kana)?.[0] || '',tail=item.base.match(trailing)?.[0] || '';
  if(!lead && !tail) return item;
- const prefix=toHiragana(lead),suffix=toHiragana(tail);
+ const prefix=toHiragana(lead),suffix=toHiragana(tail.trimStart());
  if(!item.reading.startsWith(prefix) || !item.reading.endsWith(suffix) || item.reading.length<=prefix.length+suffix.length) return item;
  return {...item,start:item.start+lead.length,end:item.end-tail.length,
   base:item.base.slice(lead.length,item.base.length-tail.length),reading:item.reading.slice(prefix.length,item.reading.length-suffix.length)};
@@ -169,7 +175,7 @@ export function loadJapaneseTokenizer() {
   if(location.protocol!=='file:' && navigator.serviceWorker) {
    try {const registration=await navigator.serviceWorker.register('./furigana-sw.js');await new Promise(resolve=>{if(registration.active)return resolve();const timer=setTimeout(resolve,10000);const worker=registration.installing || registration.waiting;if(!worker){clearTimeout(timer);return resolve();}worker.addEventListener('statechange',()=>{if(worker.state==='activated' || worker.state==='redundant'){clearTimeout(timer);resolve();}});});}catch(_){}
   }
-  const worker=new Worker(new URL('./furigana-worker.js?v=whole-word-2',document.baseURI).href);
+  const worker=new Worker(new URL('./furigana-worker.js?v=okurigana-3',document.baseURI).href);
   let nextId=0;const pending=new Map();
   const fail=error=>{for(const task of pending.values()){clearTimeout(task.timer);task.reject(error);}pending.clear();worker.terminate();tokenizerPromise=null;};
   worker.onerror=()=>fail(Error('離線字典工作程序載入失敗；原文讀音仍可使用'));

@@ -9,7 +9,7 @@ const rubySource=readFileSync(new URL('../furigana.js',import.meta.url),'utf8');
 const ruby=await import('data:text/javascript;base64,'+Buffer.from(rubySource).toString('base64'));
 const dictionary=await new Promise((resolve,reject)=>kuromoji.builder({dicPath:fileURLToPath(new URL('../assets/kuromoji/dict/',import.meta.url))}).build((error,value)=>error?reject(error):resolve(value)));
 const worker=readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8');
-const enrich=vm.runInNewContext(worker.slice(worker.indexOf('const enrichJapaneseReadingTokens='),worker.indexOf('self.onmessage='))+'\nenrichJapaneseReadingTokens');
+const enrich=vm.runInNewContext(worker+'\nenrichJapaneseReadingTokens',{importScripts(){},self:{},URL});
 const tokenizer={tokenize:async text=>enrich(text,dictionary)};
 for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const source=readFileSync(new URL('../'+file,import.meta.url),'utf8');

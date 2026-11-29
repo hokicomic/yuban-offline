@@ -96,6 +96,35 @@ test('dictionary ruby trims matching outer kana while retaining the exact kanji 
  }
 });
 
+test('speech-to-text spacing inside inflections keeps the visible kana out of dictionary ruby',()=>{
+ for(const space of ['', ' ', '　']){
+  const text=`😀太陽が話${space}していました。木が大${space}きい。`;
+  const annotations=readings(text);
+  for(const [base,reading] of [['話','はな'],['大','おお']]){
+   const item=annotations.find(item=>item.base===base);
+   assert.equal(item?.reading,reading);
+   assert.equal(item.start,text.indexOf(base));
+   assert.equal(text.slice(item.start,item.end),base);
+  }
+ }
+ assert.equal(readings('太陽の話を聞く。').find(item=>item.base==='話')?.reading,'はなし');
+});
+
+test('an aligned noun reading is not carried into a changed inflection',()=>{
+ const doc=api.parseRubyDocument('太陽が｜話《はなし》をしていました。');
+ const ranges=[{sourceLine:0,start:0,end:doc.text.length,text:doc.text}];
+ assert.equal(api.projectAlignedRuby(doc.text,doc,ranges)[0]?.reading,'はなし');
+ for(const text of ['太陽が話していました。','太陽が話 していました。']){
+  const projected=api.projectAlignedRuby(text,doc,ranges);
+  assert.equal(projected.length,0);
+  const annotations=api.buildFuriganaReadings(text,{text,projectedAnnotations:projected,libraryAnnotations:doc.annotations},analyze(text));
+  assert.equal(annotations.find(item=>item.base==='話')?.reading,'はな');
+ }
+ const publisher=api.parseRubyDocument('太陽が｜話《はな》していました。');
+ const sourceRange=[{sourceLine:0,start:0,end:publisher.text.length,text:publisher.text}];
+ assert.equal(api.projectAlignedRuby('太陽が話 していました。',publisher,sourceRange)[0]?.reading,'はな');
+});
+
 test('selected source range wins over another occurrence of the same text',()=>{
  const doc=api.parseRubyDocument('｜一日《いちにち》です。\n｜一日《ついたち》です。');
  const text='一日です。',ranges=[{sourceLine:1,start:0,end:text.length,text}];
