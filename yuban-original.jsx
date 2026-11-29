@@ -28,7 +28,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.336 · contextual-numeric-reference-alignment";
+const APP_VERSION = "v5.337 · bounded-reading-reference-highlight";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7615,6 +7615,31 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
     return {referenceReadings,cueReadings,cueReadingKeys,fold};
 };
 
+const haveSameSubtitleNumberKeys = (left,right) => {
+    const numbers=value=>value.match(/[+−-]?\p{N}+(?:[.,:*/٫٬]\p{N}+)*(?:[%٪‰])?/gu) || [];
+    return JSON.stringify(numbers(left))===JSON.stringify(numbers(right));
+};
+const hasBoundedSubtitleReadingDifference = (query,key,maxCost) => {
+    if(!haveSameSubtitleNumberKeys(query,key))return false;
+    const raw=Array.from(query),reference=Array.from(key);
+    let head=0,tail=0;
+    while(head<raw.length && raw[head]===reference[head])head++;
+    while(tail<Math.min(raw.length,reference.length)-head && raw.at(-1-tail)===reference.at(-1-tail))tail++;
+    if(head<4 || tail<4 || head+tail<Math.max(raw.length,reference.length)*.75)return false;
+    const from=raw.slice(head,raw.length-tail),to=reference.slice(head,reference.length-tail);
+    if(!from.length || !to.length || Math.max(from.length,to.length)>3)return false;
+    const row=Array.from({length:to.length+1},(_,i)=>i);
+    from.forEach((char,i)=>{
+        let diagonal=row[0];row[0]=i+1;
+        to.forEach((other,j)=>{
+            const above=row[j+1];
+            row[j+1]=Math.min(above+1,row[j]+1,diagonal+Number(char!==other));
+            diagonal=above;
+        });
+    });
+    return row.at(-1)<=maxCost;
+};
+
 const createUnicodeSubtitleReferenceResolver = searchIndex => {
     const profile=searchIndex.readingProfile;
     const normalize=(text,readings)=>profile?normalizeSubtitleReading(text,readings,profile.fold):normalizeSubtitleUnicode(text);
@@ -7638,7 +7663,17 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         if(!range)return -1;
         return offsets.findIndex(item=>item && item.sourceLine===range.sourceLine && (last?item.end===range.end:item.start===range.start));
     };
-    return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false}={})=>{
+    const getRanges=(start,end)=>{
+        const ranges=[];
+        for(let i=start;i<end;i++) {
+            const unit=offsets[i];if(!unit)continue;
+            const range=ranges.at(-1);
+            if(range?.sourceLine===unit.sourceLine)range.end=unit.end;
+            else ranges.push({sourceLine:unit.sourceLine,start:unit.start,end:unit.end});
+        }
+        return ranges.map(range=>({...range,text:lineTexts.get(range.sourceLine).slice(range.start,range.end)}));
+    };
+    return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false,throughDocumentEnd=false}={})=>{
         const query=normalize(raw,profile?.cueReadings.get(raw)).key;
         const queryLength=Array.from(query).length;
         if(!query || (queryLength<4 && !after.length && !before.length))return {reason:'short_without_adjacent_context'};
@@ -7683,17 +7718,26 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             const completeSpan=Boolean(profile && endsAtSentenceBoundaries(first,last));
             if((shortReading || key!==query) && !completeSpan)continue;
             if(sequential && sourceLine>=0 && (first.sourceLine<sourceLine-1 || first.sourceLine>sourceLine+48))continue;
-            const ranges=[];
-            for(let i=start;i<end;i++) {
-                const unit=offsets[i];if(!unit)continue;
-                const range=ranges.at(-1);
-                if(range?.sourceLine===unit.sourceLine)range.end=unit.end;
-                else ranges.push({sourceLine:unit.sourceLine,start:unit.start,end:unit.end});
-            }
-            ranges.forEach(range=>range.text=lineTexts.get(range.sourceLine).slice(range.start,range.end));
+            const ranges=getRanges(start,end);
             seenSpans.add(spanKey);
             candidates.push({ranges,cost:0,text:ranges.map(range=>range.text).join('\n'),completeSpan});
             if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
+        }
+        // When adjacent cues delimit one complete source span, a short ASR
+        // reading error can be reviewed without searching other occurrences.
+        if(profile && !exactOnly && !candidates.length && afterIndex>=0 && (beforeIndex>=0 || throughDocumentEnd)) {
+            const end=beforeIndex>=0?beforeIndex:sequence.length;
+            const first=offsets[afterIndex],last=offsets[end-1],key=sequence.slice(afterIndex,end);
+            const completeSpan=first && last && endsAtSentenceBoundaries(first,last);
+            if(completeSpan && !key.includes('\0') && !cutsNumber(afterIndex) && !cutsNumber(end) &&
+                queries.some(reading=>hasBoundedSubtitleReadingDifference(reading,key,beforeIndex>=0?2:1))) {
+                const ranges=getRanges(afterIndex,end);
+                const source=getSubtitleReferenceSentenceText(ranges,lineTexts);
+                // Pronunciation can spell out a numeral that the literal
+                // channel recognized as a quantity. Check that channel too.
+                if(haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(raw).key,normalizeSubtitleUnicode(source).key))
+                    candidates.push({ranges,cost:1,completeSpan});
+            }
         }
         // Strong unchanged context can locate a long Unicode sentence even
         // when ASR substitutes a short span. Keep factual changes reviewable.
@@ -7705,16 +7749,14 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 const low=start+query.length-slack,high=start+query.length+slack;
                 for(let at=sequence.indexOf(tail,Math.max(start+12,low-12));at>=0 && at+12<=high;at=sequence.indexOf(tail,at+1)) {
                     const end=at+12,key=sequence.slice(start,end);if(key.includes('\0'))continue;
-                    const numbers=value=>value.match(/[+−-]?\p{N}+(?:[.,:*/٫٬]\p{N}+)*(?:[%٪‰])?/gu) || [];
-                    if(JSON.stringify(numbers(query))!==JSON.stringify(numbers(key)))continue;
+                    if(!haveSameSubtitleNumberKeys(query,key))continue;
                     const difference=getSubtitleSpanDifferences(query,key);
                     if(!difference || difference.agreement<.93 || difference.edits.length>3 || difference.edits.reduce((sum,edit)=>sum+Math.max(edit.from.length,edit.to.length),0)>slack)continue;
                     const first=offsets[start],last=offsets[end-1];if(!first || !last)continue;
                     if((after.length && start!==afterIndex)||(before.length && end!==beforeIndex))continue;
                     if(offsets[start-1]?.sourceLine===first.sourceLine && offsets[start-1]?.start===first.start || offsets[end]?.sourceLine===last.sourceLine && offsets[end]?.end===last.end)continue;
                     if(sequential && sourceLine>=0 && (first.sourceLine<sourceLine-1 || first.sourceLine>sourceLine+48))continue;
-                    const ranges=[];for(let i=start;i<end;i++){const unit=offsets[i];if(!unit)continue;const range=ranges.at(-1);if(range?.sourceLine===unit.sourceLine)range.end=unit.end;else ranges.push({sourceLine:unit.sourceLine,start:unit.start,end:unit.end});}
-                    ranges.forEach(range=>range.text=lineTexts.get(range.sourceLine).slice(range.start,range.end));
+                    const ranges=getRanges(start,end);
                     candidates.push({ranges,cost:1,text:ranges.map(range=>range.text).join('\n')});
                     if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
                 }
@@ -7883,13 +7925,13 @@ const createSubtitleReferenceResolver = searchIndex => {
         while(low<high){const mid=(low+high)>>>1;if(tokens[mid].start<range.start)low=mid+1;else high=mid;}
         return low<end && tokens[low].start===range.start?low:-1;
     };
-    const resolve = (cue, { sourceLine = -1, sequential = false, after = [], before = [] } = {}) => {
+    const resolve = (cue, { sourceLine = -1, sequential = false, after = [], before = [], throughDocumentEnd = false } = {}) => {
         const raw = typeof cue === 'string' ? cue : String(cue?.text || '');
         const objectCue = cue && typeof cue === 'object';
         // A result depends on the trusted location as well as the cue. A failed
         // speculative lookup must not poison a later lookup after a document
         // switch or a newly established anchor. Bound each cue to four contexts.
-        const contextKey = JSON.stringify([sourceLine, sequential, after.map(({sourceLine,start,end})=>[sourceLine,start,end]), before.map(({sourceLine,start,end})=>[sourceLine,start,end])]);
+        const contextKey = JSON.stringify([sourceLine, sequential, after.map(({sourceLine,start,end})=>[sourceLine,start,end]), before.map(({sourceLine,start,end})=>[sourceLine,start,end]), throughDocumentEnd]);
         const cached = objectCue ? cueCache.get(cue) : textCache.get(raw);
         if (cached?.raw === raw && cached.results.has(contextKey)) return cached.results.get(contextKey);
         const remember = result => {
@@ -7907,7 +7949,7 @@ const createSubtitleReferenceResolver = searchIndex => {
             const literal=unicodeResolver(raw,{sourceLine,sequential,after,before,...options});
             if(literal.aligned || !searchIndex.readingProfile || !searchIndex.readingProfile.cueReadings.has(raw))return literal;
             readingResolver ||= createUnicodeSubtitleReferenceResolver(searchIndex);
-            const reading=readingResolver(raw,{sourceLine,sequential,after,before,exactOnly:false});
+            const reading=readingResolver(raw,{sourceLine,sequential,after,before,throughDocumentEnd,exactOnly:false});
             return reading.aligned || reading.candidates?.length ? reading : literal;
         };
         if(requiresUnicodeSubtitleComparison(raw))return remember(resolveUnicode());
@@ -8199,12 +8241,14 @@ const createSubtitleReferenceResolver = searchIndex => {
         return resolve(cue,options);
     };
     const resolveWithNeighbours = (cue,previousCue,nextCue,options={}) => {
-        let current=resolveFollowing(cue,previousCue,options);
+        const current=resolveFollowing(cue,previousCue,options);
         // Visiting the previous/next cue in the UI used to create this evidence
         // as a side effect. Verify the loaded neighbours now, without playback.
+        let after=[],before=[];
         if(previousCue) {
             const previous=resolve(previousCue,options);
             if(previous.aligned || previous.trusted) {
+                after=previous.ranges;
                 const retried=resolveFollowing(cue,previousCue,options);
                 if(retried.aligned || retried.trusted)return retried;
             }
@@ -8212,9 +8256,14 @@ const createSubtitleReferenceResolver = searchIndex => {
         if(nextCue) {
             const next=resolve(nextCue,options);
             if((next.aligned || next.trusted) && next.ranges.length) {
-                const retried=resolve(cue,{...options,before:next.ranges});
+                before=next.ranges;
+                const retried=resolve(cue,{...options,before});
                 if(retried.aligned || retried.trusted)return retried;
             }
+        }
+        if(searchIndex.readingProfile && !(current.aligned || current.trusted) && after.length && (before.length || !nextCue)) {
+            const retried=resolve(cue,{...options,after,before,throughDocumentEnd:!nextCue});
+            if(retried.aligned || retried.trusted)return retried;
         }
         return current;
     };
@@ -21491,20 +21540,18 @@ ${userQ}`;
         schedule();
         return () => { cancelled = true; if (window.requestIdleCallback) window.cancelIdleCallback(handle); else window.clearTimeout(handle); };
     }, [referenceSubtitleActive, subtitleReferenceResolver, subtitles, currentIndex, currentSubtitleProjection]);
-    // Paint the already-known subtitle first; defer document alignment and its
-    // memoized view together, so the media clock never waits for a TXT scan.
-    const embeddedKnowledgeRenderIndex = React.useDeferredValue(currentIndex);
-    const referenceDocumentProjection = useMemo(() => {
-        if (!referenceSubtitleActive) return null;
-        const progress = embeddedKnowledgePlaybackProgressRef.current;
-        if (embeddedKnowledgeRenderIndex === currentIndex) return currentSubtitlePresentation;
-        const cue = subtitles[embeddedKnowledgeRenderIndex];
-        const projection = subtitleReferenceResolver.resolveWithNeighbours(cue, subtitles[embeddedKnowledgeRenderIndex - 1], subtitles[embeddedKnowledgeRenderIndex + 1], {
-            sourceLine: progress.documentText === embeddedKnowledgeText ? progress.maxSourceLine : -1
-        });
-        const {accepted,originals}=readReferenceChoices(projection,cue);
-        return applyCompleteSentenceReferencePreference(projection,cue,accepted,originals);
-    }, [referenceSubtitleActive, subtitleReferenceResolver, subtitles, embeddedKnowledgeRenderIndex, embeddedKnowledgeText, referenceDecisionFileKey, reviewSession, savedReferenceDecisions, referenceBoundaryRevision, currentIndex, currentSubtitlePresentation]);
+    // Paint verified offsets with the status that reported them. Only the
+    // fallback document scan waits for a deferred render.
+    const knowledgeReferenceFrame = useMemo(() => ({index:currentIndex, projection:currentSubtitlePresentation,
+        document:embeddedKnowledgeAlignmentIndex, subtitles}), [currentIndex,currentSubtitlePresentation,embeddedKnowledgeAlignmentIndex,subtitles]);
+    const deferredKnowledgeReferenceFrame = React.useDeferredValue(knowledgeReferenceFrame);
+    const deferredReferenceIsCurrent = deferredKnowledgeReferenceFrame.document===embeddedKnowledgeAlignmentIndex &&
+        deferredKnowledgeReferenceFrame.subtitles===subtitles;
+    const hasVerifiedReferenceRange = (currentSubtitlePresentation?.aligned || currentSubtitlePresentation?.trusted) && currentSubtitlePresentation.ranges.length>0;
+    const renderedKnowledgeReferenceFrame = referenceSubtitleActive && !hasVerifiedReferenceRange && deferredReferenceIsCurrent
+        ? deferredKnowledgeReferenceFrame : knowledgeReferenceFrame;
+    const embeddedKnowledgeRenderIndex = renderedKnowledgeReferenceFrame.index;
+    const referenceDocumentProjection = referenceSubtitleActive ? renderedKnowledgeReferenceFrame.projection : null;
     const embeddedKnowledgeSubtitleMatches = useMemo(() => {
         const subtitleText = subtitles[embeddedKnowledgeRenderIndex]?.text || "";
         const manualAnchorKey = `${embeddedKnowledgeDocumentKey}:${embeddedKnowledgeRenderIndex}`;

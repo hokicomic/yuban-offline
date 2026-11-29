@@ -1051,6 +1051,28 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         platform: 'node', format: 'cjs', external: ['react'], write: false, logLevel: 'silent' });
     const module = { exports: {} };
     vm.runInNewContext(compiled.outputFiles[0].text, { module, exports: module.exports, require, console, setTimeout, clearTimeout });
+    test('a verified reading highlights the original on the same render as its subtitle status: ' + file, () => {
+        const line='今は くつを はきます。';
+        const ranges=[{sourceLine:0,start:0,end:line.length-1,text:line.slice(0,-1)}];
+        const pending={aligned:true,trusted:false,reviewDifferences:[{text:'靴 → くつ'}],text:line,ranges};
+        const subtitles=[{text:'昔は着物を着ました'}, {text:'今は靴を吐きます'}];
+        const document={};
+        const stale={index:0,projection:null,document,subtitles};
+        const frameCode=source.slice(source.indexOf('    const knowledgeReferenceFrame ='),source.indexOf('    const embeddedKnowledgeSubtitleMatches ='));
+        const context={currentIndex:1,currentSubtitlePresentation:pending,embeddedKnowledgeAlignmentIndex:document,subtitles,
+            referenceSubtitleActive:true,useMemo:fn=>fn(),React:{useDeferredValue:()=>stale}};
+        const snapshot=()=>vm.runInNewContext(frameCode+'\n({embeddedKnowledgeRenderIndex,referenceDocumentProjection})',context);
+        const frame=snapshot();
+        assert.equal(frame.embeddedKnowledgeRenderIndex,1);
+        assert.equal(frame.referenceDocumentProjection,pending);
+        const markup=renderToStaticMarkup(React.createElement(module.exports.MarkdownView,{
+            content:line,treatWholeDocumentAsOriginal:true,activeKnowledgeSubtitleText:frame.referenceDocumentProjection.text,
+            activeKnowledgeSourceLines:[0],activeKnowledgeLineTexts:frame.referenceDocumentProjection.ranges
+        }));
+        assert.match(markup,/<mark[^>]*>今は くつを はきます<\/mark>。/u);
+        assert.equal(vm.runInNewContext(frameCode+'\nembeddedKnowledgeRenderIndex',{...context,currentSubtitlePresentation:null}),0);
+        assert.equal(vm.runInNewContext(frameCode+'\nembeddedKnowledgeRenderIndex',{...context,currentSubtitlePresentation:null,embeddedKnowledgeAlignmentIndex:{}}),1);
+    });
     test('the actual renderer preserves verified offsets for a repeated one-word caption in one paragraph: ' + file, () => {
         const ref='They held sapphires infused with Stormlight. Profane. Later he said Profane, but beautiful.';
         const book=resolver(ref),previous={text:'They held sapphires infused with Stormlight.'};

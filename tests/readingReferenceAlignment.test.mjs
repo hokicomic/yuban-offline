@@ -28,6 +28,32 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],tokenizer);
   return {document,index,cue,profile,resolver:api.createSubtitleReferenceResolver({...index,readingProfile:profile})};
  };
+ test('verified adjacent cues locate a short imperfect reading and keep the original playback bounds: '+file,async()=>{
+  const ref='｜今《いま》は くつを はきます。\n\n｜昔《むかし》は わらじを はきました。\n\n｜今《いま》は　｜学校《がっこう》で　｜勉強《べんきょう》します。';
+  const document=ruby.parseRubyDocument('[原文]\n'+ref),index=api.buildKnowledgeOriginalSearchIndex(document.text);
+  const previous={text:'今は靴を吐きます',start:8.9,end:11.35};
+  const cue={text:'昔は割地を吐きました',start:11.35,end:15.19};
+  const next={text:'今は学校で勉強します',start:15.19,end:18.08};
+  const conflictingNumber={...cue,text:'昔は６個のわらじを吐きました'};
+  const profile=await api.prepareSubtitleReadingProfile(index,document,[previous,cue,next,conflictingNumber],tokenizer);
+  const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+  assert.equal(resolver.resolve(cue).aligned,undefined);
+  assert.equal(resolver.resolveWithNeighbours(cue,previous,null).aligned,undefined,'the source continues beyond this candidate');
+  const result=resolver.resolveWithNeighbours(cue,previous,next);
+  assert.equal(result.aligned,true);
+  assert.equal(result.trusted,false);
+  assert.equal(result.ranges[0].text,'昔は わらじを はきました');
+  assert.deepEqual(Array.from(result.reviewDifferences,item=>item.text),['割地 → わらじ','吐 → は']);
+  assert.equal(api.applySubtitleReferencePreference(result).text,'昔は わらじを はきました。');
+  assert.equal(resolver.resolveWithNeighbours(conflictingNumber,previous,next).aligned,undefined);
+  assert.equal(practiceTimeline([previous,cue,next],index)[1],cue);
+  const quantityDoc=ruby.parseRubyDocument('[原文]\n'+ref.replace('わらじ','｜三《さん》回わらじ'));
+  const quantityIndex=api.buildKnowledgeOriginalSearchIndex(quantityDoc.text);
+  const fourTimes={...cue,text:'昔は四回わらじを吐きました'};
+  const quantityProfile=await api.prepareSubtitleReadingProfile(quantityIndex,quantityDoc,[previous,fourTimes,next],tokenizer);
+  const quantityResolver=api.createSubtitleReferenceResolver({...quantityIndex,readingProfile:quantityProfile});
+  assert.equal(quantityResolver.resolveWithNeighbours(fourTimes,previous,next).aligned,undefined,'the original quantity remains authoritative when readings spell it out');
+ });
  test('captured Momotaro paragraph aligns across seven sentences without caption periods: '+file,async()=>{
   const ref='むかしむかし、ある｜村《むら》に、おじいさんとおばあさんがいました。\nある｜日《ひ》、おじいさんは｜山《やま》へ｜行《い》きました。\nおばあさんは｜川《かわ》へ｜洗濯《せんたく》に｜行《い》きました。\nおばあさんが｜川《かわ》で｜洗濯《せんたく》をしていました。\nすると、｜川《かわ》の｜上《うえ》のほうから、｜大《おお》きな｜桃《もも》が｜流《なが》れてきました。\n「まあ、｜大《おお》きい｜桃《もも》！」\nおばあさんは｜桃《もも》を｜家《いえ》へ｜持《も》って｜帰《かえ》りました。';
   const raw='昔々、ある村に、おじいさんとおばあさんがいました ある日、おじいさんは山へ行きました おばあさんは川へ選択に行きました おばあさんが川で選択をしていました すると、川の上の方から大きな桃が流れてきました まあ、大きい桃 おばあさんはももを家へ持って帰りました。';
