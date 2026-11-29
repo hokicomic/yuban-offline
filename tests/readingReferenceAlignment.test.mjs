@@ -193,6 +193,8 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const result=resolver.resolveWithNeighbours(cue,labels,null);
   assert.equal(result.aligned,true);
   assert.equal(result.ranges[0].sourceLine,1);
+  const heading=await setup('たい焼き','タイヤキ');
+  assert.equal(heading.resolver.resolve(heading.cue).aligned,true,'a single spoken title remains eligible');
  });
  test('homophones locate for review but negation, dates and repeated locations stay protected: '+file,async()=>{
   const ref='おばあさんは川へ｜洗濯《せんたく》に行きました。';
