@@ -571,7 +571,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.337 · bounded-reading-reference-highlight";
+const APP_VERSION = "v5.338 · compact-subtitle-controls";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10310,24 +10310,83 @@ const SUBTITLE_DELETION_GAP_STYLE = {display:'inline-block',position:'relative',
 const SUBTITLE_DELETION_BUTTON_STYLE = {position:'absolute',left:'50%',top:'1em',transform:'translateX(-50%)',width:'0.8em',height:'0.6em',
     display:'inline-flex',alignItems:'center',justifyContent:'center',padding:'0',border:'0',background:'transparent',color:'#2563eb',font:'inherit',lineHeight:'1',cursor:'help',userSelect:'none'};
 const SUBTITLE_DELETION_ICON_PATH = 'M21 4H8L1 12l7 8h13a2 2 0 0 0 2-2V6a2 2 0 0 0-2-2ZM11 9l6 6m0-6-6 6';
-const paintSubtitleReferenceCorrections = (editor, text, projection, onDeletionInspect = null) => {
+const getSubtitleReviewAnchors = (projection, suggestions, text) => {
+    if (!suggestions?.length || projection?.text !== text) return [];
+    const edits = [...projection.edits].sort((a,b)=>a.start-b.start || a.end-b.end);
+    const mapOffset = (point, affinity) => {
+        let shift = 0;
+        for (const edit of edits) {
+            if (point < edit.start || point === edit.start && affinity === 'before') break;
+            if (point < edit.end) return edit.start + shift + (affinity === 'after' && point > edit.start ? edit.text.length : 0);
+            shift += edit.text.length - (edit.end - edit.start);
+        }
+        return point + shift;
+    };
+    return suggestions.map(({ suggestion, choice }) => {
+        const { start: rawStart, end: rawEnd } = suggestion.edit;
+        let start = Math.min(text.length, mapOffset(rawStart, 'before'));
+        let end = Math.min(text.length, mapOffset(rawEnd, 'after'));
+        // Reference punctuation and formatting can be included in a nearby edit.
+        const visible = choice === 'original' ? suggestion.edit.from : suggestion.edit.to ?? suggestion.edit.text;
+        const section = text.slice(start,end);
+        const match = visible && section.indexOf(visible);
+        if (typeof match === 'number' && match >= 0 && section.indexOf(visible,match+1)<0) {
+            start += match;
+            end = start + visible.length;
+        }
+        if (suggestion.side !== 'difference' && choice !== 'text') start = end = suggestion.side === 'leading' ? 0 : text.length;
+        if (!visible && choice !== 'original') end = start;
+        return { start, end: Math.max(start,end), key: suggestion.signature };
+    }).sort((a,b)=>a.start-b.start || a.end-b.end);
+};
+const getSubtitleCaptionRuns = (from,to,ranges,anchors,includeEnd) => {
+    const here = anchors.filter(item=>item.start<to && item.end>from || item.start===item.end && item.start>=from && (item.start<to || includeEnd && item.start===to));
+    const stops = new Set([from,to]);
+    for (const item of [...ranges,...here]) {
+        if (item.start>from && item.start<to) stops.add(item.start);
+        if (item.end>from && item.end<to) stops.add(item.end);
+    }
+    const points = [...stops].sort((a,b)=>a-b), runs = [];
+    for (let index=0; index<points.length; index++) {
+        const start=points[index], end=points[index+1];
+        const inline=here.filter(item=>item.start===start && item.end===start).map(item=>item.key);
+        if (inline.length) runs.push({start,end:start,keys:inline});
+        if (end!==undefined) runs.push({ start,end,corrected:ranges.some(item=>item.start<end && item.end>start),
+            keys:here.filter(item=>item.start<end && item.end>start).map(item=>item.key) });
+    }
+    return runs;
+};
+const SUBTITLE_REVIEW_TRIGGER_STYLE = {color:'#1d4ed8',cursor:'pointer',font:'inherit',userSelect:'text',textDecoration:'underline dotted',textUnderlineOffset:'0.16em'};
+const SUBTITLE_REVIEW_POINT_STYLE = {display:'inline-block',width:'0.46em',height:'0.55em',border:0,borderBottom:'2px dotted currentColor',padding:0,background:'transparent',verticalAlign:'baseline'};
+const handleSubtitleReviewWordClick = (event, keys, open) => {
+    if (event.currentTarget.ownerDocument.getSelection?.()?.toString()) return;
+    event.stopPropagation();
+    open?.(keys,event.currentTarget);
+};
+const paintSubtitleReferenceCorrections = (editor, text, projection, onDeletionInspect = null, anchors = [], onReview = null) => {
     if (!editor) return;
     const ranges = projection?.text === text ? getSubtitleCorrectionDisplayRanges(projection) : [];
-    const markers = projection?.text === text ? getSubtitleCorrectionDeletionMarkers(projection) : [];
+    const markers = projection?.text === text ? getSubtitleCorrectionDeletionMarkers(projection)
+        .filter(marker=>!anchors.some(item=>item.start>=marker.start && item.start<=marker.end)) : [];
     const doc = editor.ownerDocument;
-    if (!ranges.length && !markers.length) { editor.textContent = text; return; }
+    if (!ranges.length && !markers.length && !anchors.length) { editor.textContent = text; return; }
     const fragment = doc.createDocumentFragment();
-    const appendText=(from,to)=>{
-        let cursor=from;
-        for(const range of ranges) {
-            const start=Math.max(from,range.start),end=Math.min(to,range.end);
-            if(end<=start)continue;
-            if(start>cursor)fragment.appendChild(doc.createTextNode(text.slice(cursor,start)));
-            const span=doc.createElement('span');
-            span.setAttribute('data-subtitle-reference-corrected','true');span.style.color='#2563eb';
-            span.textContent=text.slice(start,end);fragment.appendChild(span);cursor=end;
+    const appendText=(from,to,includeEnd=false)=>{
+        for(const {start,end,corrected,keys} of getSubtitleCaptionRuns(from,to,ranges,anchors,includeEnd)) {
+            const value=text.slice(start,end);
+            if(!corrected && !keys.length){fragment.appendChild(doc.createTextNode(value));continue;}
+            const element=doc.createElement(keys.length?'button':'span');
+            if(corrected){element.setAttribute('data-subtitle-reference-corrected','true');element.style.color='#2563eb';}
+            if(keys.length){
+                element.type='button';
+                element.setAttribute('data-subtitle-review-trigger','true');
+                element.setAttribute('aria-haspopup','dialog');
+                element.setAttribute('aria-label',value?`${value}，查看校正選項`:'此處文字差異，查看校正選項');
+                Object.assign(element.style,SUBTITLE_REVIEW_TRIGGER_STYLE,start===end?SUBTITLE_REVIEW_POINT_STYLE:{});
+                element.onclick=event=>handleSubtitleReviewWordClick(event,keys,onReview);
+            }
+            element.textContent=value;fragment.appendChild(element);
         }
-        if(cursor<to)fragment.appendChild(doc.createTextNode(text.slice(cursor,to)));
     };
     let cursor=0;
     for(const marker of markers) {
@@ -10357,7 +10416,7 @@ const paintSubtitleReferenceCorrections = (editor, text, projection, onDeletionI
         button.onclick=event=>{event.preventDefault();event.stopPropagation();onDeletionInspect?.(marker.deleted,true);};
         gap.appendChild(button);fragment.appendChild(gap);cursor=marker.end;
     }
-    appendText(cursor,text.length);editor.replaceChildren(fragment);
+    appendText(cursor,text.length,true);editor.replaceChildren(fragment);
 };
 
 const tokenizeSubtitlePractice = (text, language = 'en', nameHints = []) => {
@@ -10832,6 +10891,9 @@ const createPlaybackShortcutHandler = getState => {
     let handledKey = null;
     return event => {
         if (event.type === 'keyup') { handledKey = null; return; }
+        const controls = event.target?.closest?.('[data-subtitle-floating-panel], [data-subtitle-compact-controls], [data-subtitle-review-trigger]');
+        if (controls?.hasAttribute?.('data-subtitle-floating-panel') || controls?.hasAttribute?.('data-subtitle-compact-controls') ||
+            controls?.hasAttribute?.('data-subtitle-review-trigger')) return;
         const beforeInput = event.type === 'beforeinput';
         if (beforeInput && event.inputType !== 'insertText') return;
         const editor = event.target?.closest?.('input, textarea, select, [contenteditable]:not([contenteditable="false"]), [role="textbox"]');
@@ -10873,7 +10935,7 @@ const createPlaybackShortcutHandler = getState => {
 };
 
 
-const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, fontSize, textRef, autoFocusEnabled = true, correction = null, contextNameHints = null, reviewContext = null, onReviewRecord = null, reviewTarget = null, furiganaSettings = null, furiganaReferenceRanges = null }) => {
+const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, fontSize, textRef, autoFocusEnabled = true, correction = null, contextNameHints = null, reviewContext = null, onReviewRecord = null, reviewTarget = null, furiganaSettings = null, furiganaReferenceRanges = null, correctionOptions, onCorrectionClick }) => {
     const answerCache = useRef(new WeakMap());
     const advanceFocusRef = useRef(null);
     const composingBlankRef = useRef(null);
@@ -10887,6 +10949,8 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     // Full captions are selectable reading text. Old accidental edits must
     // never replace the source caption or become dictation answers.
     const source = String(text || '');
+    const showCaptionRuby = !blankMode && /^ja/i.test(language || '') && furiganaSettings?.enabled;
+    const reviewAnchors = useMemo(()=>blankMode?[]:getSubtitleReviewAnchors(correction,correctionOptions,source),[blankMode,correction,correctionOptions,source]);
     const reviewWordOffset = useMemo(() => {
         if(!reviewTarget)return -1;
         const words = value => tokenizeSubtitlePractice(value, language)
@@ -10975,8 +11039,8 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
         return {subtitle,kind:'deletion',deleted,pinned:pin || (current?.deleted===deleted && current.pinned),message:`已刪除：${deleted}`};
     }), [subtitle]);
     React.useLayoutEffect(() => {
-        if (!blankMode || !subtitle) paintSubtitleReferenceCorrections(editorRef.current, source, correction, inspectDeletion);
-    }, [subtitle, source, blankMode, correction, inspectDeletion]);
+        if (!blankMode || !subtitle) paintSubtitleReferenceCorrections(editorRef.current, source, correction, inspectDeletion, showCaptionRuby?[]:reviewAnchors, onCorrectionClick);
+    }, [subtitle, source, blankMode, correction, inspectDeletion, reviewAnchors, onCorrectionClick, showCaptionRuby]);
     React.useEffect(() => { setCopyNotice(null); }, [subtitle, source]);
     const update = (word, part, value, composing, confirmShort = false) => {
         if (!subtitle) return;
@@ -11071,12 +11135,24 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     );
     const renderRubyCaptionText = (value,from) => {
         const to=from+value.length,ranges=correction?.text===source?getSubtitleCorrectionDisplayRanges(correction):[];
-        const markers=correction?.text===source?getSubtitleCorrectionDeletionMarkers(correction):[];
+        const markers=correction?.text===source?getSubtitleCorrectionDeletionMarkers(correction)
+            .filter(marker=>!reviewAnchors.some(item=>item.start>=marker.start && item.start<=marker.end)):[];
         const nodes=[];
-        const append=(a,b)=>{let cursor=a;for(const range of ranges){const start=Math.max(a,range.start),end=Math.min(b,range.end);if(end<=start)continue;if(start>cursor)nodes.push(source.slice(cursor,start));nodes.push(<span key={`color-${start}`} data-subtitle-reference-corrected="true" style={{color:'#2563eb'}}>{source.slice(start,end)}</span>);cursor=end;}if(cursor<b)nodes.push(source.slice(cursor,b));};
+        const append=(a,b,includeEnd=false)=>{
+            for (const {start,end,corrected,keys} of getSubtitleCaptionRuns(a,b,ranges,reviewAnchors,includeEnd)) {
+                const text=source.slice(start,end);
+                if(keys.length)nodes.push(<button key={`review-${start}-${end}`} type="button" data-subtitle-review-trigger
+                    data-subtitle-reference-corrected={corrected || undefined} aria-haspopup="dialog"
+                    aria-label={text?`${text}，查看校正選項`:'此處文字差異，查看校正選項'}
+                    style={{...SUBTITLE_REVIEW_TRIGGER_STYLE,...(start===end?SUBTITLE_REVIEW_POINT_STYLE:{})}}
+                    onClick={event=>handleSubtitleReviewWordClick(event,keys,onCorrectionClick)}>{text}</button>);
+                else if(corrected)nodes.push(<span key={`color-${start}`} data-subtitle-reference-corrected="true" style={{color:'#2563eb'}}>{text}</span>);
+                else nodes.push(text);
+            }
+        };
         let cursor=from;
         for(const marker of markers.filter(item=>item.start>=from && (item.start<to || to===source.length && item.start===to))){append(cursor,marker.start);nodes.push(renderDeletion({...marker,text:source.slice(marker.start,marker.end)},`ruby-delete-${marker.start}`));cursor=marker.end;}
-        append(cursor,to);return nodes;
+        append(cursor,to,to===source.length);return nodes;
     };
     const renderBlank = (token, part, key) => {
         const answer = answers[token.index];
@@ -11190,8 +11266,8 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                 <p className="w-fit max-w-full mx-auto select-text cursor-text">
                     <span ref={editorRef} contentEditable={false}
                         role={subtitle ? 'textbox' : undefined} aria-label="完整字幕文字" data-subtitle-reading="true" data-subtitle-composing="false" aria-multiline="true" aria-readonly="true" tabIndex={subtitle ? 0 : -1}
-                        className="select-text outline-none" style={/^ja/i.test(language || '') && furiganaSettings?.enabled?{display:'none'}:undefined} />
-                    {!blankMode && /^ja/i.test(language || '') && furiganaSettings?.enabled && <FuriganaView text={source} settings={furiganaSettings} referenceRanges={furiganaReferenceRanges} renderText={renderRubyCaptionText} />}
+                        className="select-text outline-none" style={showCaptionRuby?{display:'none'}:undefined} />
+                    {showCaptionRuby && <FuriganaView text={source} settings={furiganaSettings} referenceRanges={furiganaReferenceRanges} renderText={renderRubyCaptionText} />}
                     {subtitle && source.trim() && <button type="button" aria-label="複製全句" title="複製目前顯示的完整字幕"
                         onPointerDown={event=>event.preventDefault()} onClick={copySentence}
                         className="inline-flex align-middle ml-1 rounded p-1 select-none text-slate-500 hover:text-blue-600 hover:bg-blue-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
@@ -11221,6 +11297,156 @@ const SubtitleReviewWord = ({ word, number }) => {
         onClick={()=>setRevealed(value=>!value)} className="text-blue-700 rounded px-1 border border-blue-100">
         {revealed?word.accepted.join('／'):'••••'}
     </button>;
+};
+
+const getSubtitlePanelPosition = (frame, size, anchor, dragged, preferRight) => {
+    const margin = 8;
+    const minX = frame.left + margin, minY = frame.top + margin;
+    const maxX = Math.max(minX,frame.left + frame.width - size.width - margin);
+    const maxY = Math.max(minY,frame.top + frame.height - size.height - margin);
+    const x = dragged?.x ?? (anchor ? anchor.left + (anchor.width-size.width)/2 : preferRight ? maxX : minX);
+    const y = dragged?.y ?? (anchor ? anchor.bottom + size.height + margin <= frame.top+frame.height ? anchor.bottom + 4 : anchor.top - size.height - 4 : minY + 60);
+    return {x:Math.max(minX,Math.min(x,maxX)),y:Math.max(minY,Math.min(y,maxY))};
+};
+
+const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false}) => {
+    const panel = useRef(null), clearDrag = useRef(null), dragged = useRef(null);
+    const [position,setPosition] = useState(null);
+    const place = useCallback(()=>{
+        const node=panel.current, win=node?.ownerDocument.defaultView;
+        if(!win)return;
+        const viewport=win.visualViewport;
+        const frame={left:viewport?.offsetLeft || 0,top:viewport?.offsetTop || 0,width:viewport?.width || win.innerWidth,height:viewport?.height || win.innerHeight};
+        const anchorRect=anchor?.getBoundingClientRect();
+        const available=anchorRect?Math.max(anchorRect.top-frame.top,frame.top+frame.height-anchorRect.bottom)-12:frame.height-16;
+        node.style.maxHeight=`${Math.max(48,Math.min(available,frame.height*(wide ? 0.60 : 0.75)))}px`;
+        node.style.maxWidth=`${Math.max(0,frame.width-16)}px`;
+        const next=getSubtitlePanelPosition(frame,node.getBoundingClientRect(),anchorRect,dragged.current,movable);
+        setPosition(previous=>previous?.x===next.x && previous?.y===next.y?previous:next);
+        if(dragged.current)dragged.current=next;
+    },[anchor,movable,wide]);
+    React.useLayoutEffect(()=>{
+        const node=panel.current, doc=node?.ownerDocument, win=doc?.defaultView;
+        if(!open || !win)return;
+        place();
+        node.focus({preventScroll:true});
+        const outside=event=>{if(!node.contains(event.target) && !anchor?.contains(event.target) && !event.target?.closest?.('[data-subtitle-review-trigger]'))onClose();};
+        const observer=typeof win.ResizeObserver==='function'?new win.ResizeObserver(place):null;
+        observer?.observe(node);
+        if(anchor)doc.addEventListener('pointerdown',outside);
+        win.addEventListener('resize',place);
+        win.addEventListener('scroll',place,true);
+        win.visualViewport?.addEventListener('resize',place);
+        win.visualViewport?.addEventListener('scroll',place);
+        return ()=>{
+            clearDrag.current?.();
+            observer?.disconnect();
+            doc.removeEventListener('pointerdown',outside);
+            win.removeEventListener('resize',place);
+            win.removeEventListener('scroll',place,true);
+            win.visualViewport?.removeEventListener('resize',place);
+            win.visualViewport?.removeEventListener('scroll',place);
+        };
+    },[open,place,anchor,onClose]);
+    const startDrag = event => {
+        if(event.button!==0 || event.target.closest('button'))return;
+        const node=panel.current,win=node.ownerDocument.defaultView,rect=node.getBoundingClientRect();
+        const {pointerId,clientX,clientY}=event;
+        const move=next=>{
+            if(next.pointerId!==pointerId)return;
+            dragged.current={x:rect.left+next.clientX-clientX,y:rect.top+next.clientY-clientY};
+            place();
+        };
+        const stop=()=>{
+            win.removeEventListener('pointermove',move);
+            win.removeEventListener('pointerup',stop);
+            win.removeEventListener('pointercancel',stop);
+            clearDrag.current=null;
+        };
+        clearDrag.current?.();
+        clearDrag.current=stop;
+        win.addEventListener('pointermove',move);
+        win.addEventListener('pointerup',stop);
+        win.addEventListener('pointercancel',stop);
+        event.preventDefault();
+    };
+    if(!open)return null;
+    return <section ref={panel} id={id} tabIndex={-1} role="dialog" aria-label={title} data-subtitle-floating-panel
+        className="fixed z-[56] overflow-y-auto rounded-xl border border-slate-300 bg-white text-left text-sm font-normal text-slate-800 shadow-lg outline-none"
+        style={{left:position?.x ?? 8,top:position?.y ?? 8,width:`min(${wide? '36rem' : '20rem'}, calc(100vw - 16px))`}}
+        onClick={event=>event.stopPropagation()}
+        onKeyDown={event=>{if(event.key==='Escape' && !event.nativeEvent.isComposing){event.preventDefault();event.stopPropagation();onClose();anchor?.focus({preventScroll:true});}}}>
+        <div className={`sticky top-0 flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2.5 py-1 ${movable?'cursor-move select-none touch-none':''}`}
+            onPointerDown={movable?startDrag:undefined}>
+            <strong className="text-xs">{title}</strong>
+            <button type="button" aria-label={`關閉${title}`} onClick={()=>{onClose();anchor?.focus({preventScroll:true});}}
+                className="rounded p-1 text-slate-600 hover:bg-slate-200"><X size={16} aria-hidden="true" /></button>
+        </div>
+        <div className="p-2.5">{children}</div>
+    </section>;
+};
+
+const readSubtitleStudyNote = async (folder, filename, sidecar=null) => {
+    if(!folder) return sidecar ? await sidecar.text() : null;
+    try{return await (await (await folder.getFileHandle(filename)).getFile()).text();}
+    catch(error){if(error.name==='NotFoundError')return null;throw error;}
+};
+
+const saveSubtitleStudyNote = async (folder, filename, baseline, text) => {
+    if(!folder || typeof folder.queryPermission==='function' && await folder.queryPermission({mode:'readwrite'})!=='granted')return 'download';
+    if(await readSubtitleStudyNote(folder,filename)!==baseline)return 'conflict';
+    const handle=await folder.getFileHandle(filename,{create:true}), writer=await handle.createWritable();
+    try{await writer.write(text);await writer.close();}
+    catch(error){try{await writer.abort();}catch(_){}throw error;}
+    return 'saved';
+};
+
+const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDownload}) => {
+    const storageKey='yuban-study-note:'+identity;
+    const [note,setNote]=useState(()=>{
+        try{const value=JSON.parse(localStorage.getItem(storageKey));if(typeof value?.text==='string')return value;}catch(_){}
+        return {text:'',baseline:null};
+    });
+    const [loaded,setLoaded]=useState(false), [saving,setSaving]=useState(false), [status,setStatus]=useState('');
+    const store=useCallback(value=>{
+        try{localStorage.setItem(storageKey,JSON.stringify(value));return true;}catch(_){return false;}
+    },[storageKey]);
+    useEffect(()=>{
+        if(!open || loaded)return;
+        let current=true;
+        readSubtitleStudyNote(folder,filename,sidecar).then(text=>{
+            if(!current)return;
+            setNote(previous=>text===null || previous.text!==(previous.baseline ?? '')?previous:{text,baseline:text});
+            setLoaded(true);
+        }).catch(()=>{if(current){setLoaded(true);setStatus('無法讀取資料夾筆記，可下載副本。');}});
+        return ()=>{current=false;};
+    },[open,loaded,folder,filename,sidecar]);
+    const download=()=>onDownload(new Blob([note.text],{type:'text/markdown;charset=utf-8'}),filename);
+    const save=async()=>{
+        if(saving || !loaded)return;
+        const cached=store(note);
+        setSaving(true);
+        try{
+            const result=await saveSubtitleStudyNote(folder,filename,note.baseline,note.text);
+            if(result==='saved'){
+                const saved={text:note.text,baseline:note.text};setNote(saved);store(saved);setStatus('已存到影音資料夾');
+            }else{
+                download();
+                setStatus(result==='conflict'?'資料夾筆記已有變更，已下載此份副本。':cached?'已下載筆記並存於此瀏覽器':'已下載筆記');
+            }
+        }catch(_){setStatus(cached?'資料夾寫入失敗，已保留本機草稿。':'儲存失敗，請下載副本。');}
+        finally{setSaving(false);}
+    };
+    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} movable>
+        <textarea aria-label="筆記內容" value={note.text} readOnly={!loaded || saving} rows={5} dir="auto"
+            onChange={event=>{const next={...note,text:event.target.value};setNote(next);setStatus(store(next)?'草稿已保留於此瀏覽器':'草稿尚未保存，請儲存或下載');}}
+            className="block w-full resize-y rounded border border-slate-300 px-2 py-1.5 text-base leading-relaxed" />
+        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
+            <button type="button" onClick={save} disabled={!loaded || saving} className="rounded bg-blue-700 px-2 py-1 text-white disabled:opacity-50">儲存</button>
+            <button type="button" onClick={download} disabled={!loaded || saving} className="rounded border border-slate-300 px-2 py-1">下載副本</button>
+            <span role="status" className="text-slate-600">{status || (!loaded?'載入中…':'')}</span>
+        </div>
+    </SubtitleFloatingPanel>;
 };
 
 export default function App() {
@@ -12296,7 +12522,10 @@ export default function App() {
     const [reviewSession,setReviewSession]=useState(null);
     const activeReviewRef=useRef(null);
     const [reviewRevision,refreshReview]=useState(0);
-    const [showReview,setShowReview]=useState(false);
+    const [captionPopover,setCaptionPopover]=useState(null);
+    const [showStudyNotes,setShowStudyNotes]=useState(false);
+    const closeCaptionPopover=useCallback(()=>setCaptionPopover(null),[]);
+    const closeStudyNotes=useCallback(()=>setShowStudyNotes(false),[]);
     const [reviewOnlyPending,setReviewOnlyPending]=useState(true);
     const [reviewRevealKey,setReviewRevealKey]=useState(0);
     const [selectedReviewId,setSelectedReviewId]=useState(null);
@@ -22051,14 +22280,24 @@ ${userQ}`;
             setReferenceBoundaryRevision(revision=>revision+1);
         }
     };
-    const confirmReferenceBoundary = suggestion => saveReferenceChoices(subtitles[currentIndex],[[suggestion,'text']]);
-    const useOriginalReferenceDifference = suggestion => saveReferenceChoices(subtitles[currentIndex],[[suggestion,'original']]);
-    const undoReferenceConfirmations = () => {
-        const cue=subtitles[currentIndex];
-        const {accepted}=readReferenceChoices(currentSubtitleProjection,cue);
-        const suggestions=[...(currentSubtitleProjection?.boundaryOmissions || []),...(currentSubtitleProjection?.reviewDifferences || [])];
-        saveReferenceChoices(cue,suggestions.filter(item=>accepted?.has(item.signature))
-            .map(item=>[item,item.side==='difference'?'original':'reset']));
+    const captionCue = subtitles[currentIndex];
+    const correctionOptions = useMemo(()=>{
+        if(!referenceSubtitleActive || !referenceSubtitleCorrectionEnabled || isSubtitleBlankMode || !currentSubtitleProjection)return [];
+        const {accepted,originals}=readReferenceChoices(currentSubtitleProjection,captionCue);
+        return [...(currentSubtitleProjection.boundaryOmissions || []),...(currentSubtitleProjection.reviewDifferences || [])]
+            .map(suggestion=>({suggestion,choice:accepted?.has(suggestion.signature)?'text':originals?.has(suggestion.signature)?'original':null}));
+    },[referenceSubtitleActive,referenceSubtitleCorrectionEnabled,isSubtitleBlankMode,currentSubtitleProjection,captionCue,
+        referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+    const openCaptionCorrection = useCallback((keys,anchor)=>{
+        setCaptionPopover(previous=>previous?.type==='correction' && previous.cue===captionCue && previous.keys.join()===keys.join()
+            ? null : {type:'correction',cue:captionCue,keys,anchor});
+    },[captionCue]);
+    useEffect(()=>{setCaptionPopover(previous=>previous?.type!=='review'?null:previous);},[captionCue,isSubtitleBlankMode,referenceSubtitleActive,referenceSubtitleCorrectionEnabled]);
+    const openCaptionCorrectionOptions = captionPopover?.type==='correction' && captionPopover.cue===captionCue
+        ? correctionOptions.filter(item=>captionPopover.keys.includes(item.suggestion.signature)) : [];
+    const selectCaptionCorrection = (suggestion, choice) => {
+        saveReferenceChoices(captionCue,[[suggestion,choice]]);
+        closeCaptionPopover();
     };
     useEffect(() => {
         if (!referenceSubtitleActive) return;
@@ -23814,6 +24053,15 @@ ${userQ}`;
         return result;
     }, [playlist, knowledgeTxtOptions, quizKnowledgeBankMap]);
     const currentPlaylistTrack = (currentTrackIndex >= 0 && playlist[currentTrackIndex]) ? playlist[currentTrackIndex] : null;
+    const studyNotesMedia = currentPlaylistTrack?.mediaFile;
+    const studyNotesFilename = `${String(studyNotesMedia?.name || currentPlaylistTrack?.name || '語伴').replace(/[\\/]/gu,'_')}.yuban-notes.md`;
+    const studyNotesIdentity = JSON.stringify([studyNotesMedia?.webkitRelativePath || openedFolderNameRef.current,
+        studyNotesFilename,studyNotesMedia?.size,studyNotesMedia?.lastModified]);
+    const studyNotesFolder = studyNotesMedia && !studyNotesMedia.isRemotePCloud
+        ? mp3SourceFolderHandles.get(studyNotesMedia) || openedFolderHandleRef.current : null;
+    const studyNotesFile = selectedFolderFilesRef.current[studyNotesFilename.toLowerCase()];
+    const parentOfStudyFile = file=>String(file?.webkitRelativePath || '').split('/').slice(0,-1).join('/');
+    const studyNotesSidecar = studyNotesFile && parentOfStudyFile(studyNotesMedia)===parentOfStudyFile(studyNotesFile) ? studyNotesFile : null;
     const currentKnowledgeTabAnchorName = useMemo(() => {
         return String(
             activeTrackKnowledgeTabName ||
@@ -23911,7 +24159,7 @@ ${userQ}`;
         const text = subtitleTextRef.current;
         if (!card || !text) return undefined;
         const fitIfNeeded = () => {
-            const usableHeight = Math.max(0, card.clientHeight - 32); // p-4 top + bottom
+            const usableHeight = Math.max(0, card.clientHeight - 20 - (card.firstElementChild?.clientHeight || 0));
             if (text.scrollHeight > usableHeight + 1) {
                 setFittedSubtitleFontSize(previous => Math.max(isSubtitleBlankMode ? 16 : 12, previous - 1));
             }
@@ -25013,82 +25261,62 @@ ${userQ}`;
                                     event.preventDefault(); setIsSubtitleBlankMode(mode => !mode);
                                 }
                             }}>
-                            <div ref={subtitleCardRef} className="w-full h-full rounded-xl p-4 text-center flex flex-col items-stretch justify-start overflow-auto border bg-white border-gray-200 shadow-sm">
-                                {/^ja/i.test(trackLanguage) && <label className="inline-flex items-center justify-end gap-1 text-xs text-slate-500 mb-1" onClick={event=>event.stopPropagation()}>
-                                    <input type="checkbox" checked={showFurigana} onChange={event=>setShowFurigana(event.target.checked)} />顯示日文讀音（填空仍須點擊）
-                                </label>}
-                                {isTopPanelDocumentMode && (
-                                    <div className="flex flex-wrap items-center justify-end gap-2 mb-1 text-[10px] text-slate-500">
-                                        <span role="status" aria-label="本句文本對照狀態" aria-live="polite"
-                                            className={`text-[11px] font-medium ${subtitleReferenceStatus.tone}`}>{subtitleReferenceStatus.text}</span>
-                                        <label className="inline-flex items-center gap-1 cursor-pointer">
-                                            <input type="checkbox" checked={referenceSubtitleCorrectionEnabled} onChange={event => setReferenceSubtitleCorrectionEnabled(event.target.checked)} />參照校正字幕
+                            <div ref={subtitleCardRef} className="w-full h-full rounded-xl px-3 py-2 text-center flex flex-col items-stretch justify-start overflow-auto border bg-white border-gray-200 shadow-sm">
+                                <div data-subtitle-compact-controls className="mb-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-left text-xs text-slate-600" onClick={event=>event.stopPropagation()}>
+                                    <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                                        <button type="button" disabled={!reviewSession} aria-expanded={captionPopover?.type==='review' && Boolean(reviewSession)}
+                                            aria-controls="subtitle-review-panel" onClick={event=>{
+                                                const anchor=event.currentTarget;
+                                                setReviewRevealKey(n=>n+1);
+                                                setCaptionPopover(previous=>previous?.type==='review'?null:{type:'review',anchor});
+                                            }} className="whitespace-nowrap text-blue-700 disabled:opacity-40">錯題複習（{reviewSession?.document.entries.filter(entry=>!entry.mastered).length || 0}）</button>
+                                        <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                                            <input type="checkbox" checked={showStudyNotes} aria-controls="subtitle-study-notes" onChange={event=>setShowStudyNotes(event.target.checked)} />學習筆記
                                         </label>
-                                        <label className="inline-flex items-center gap-1 cursor-pointer" title="以字幕檔時間為準。只有原文完整句橫跨相鄰字幕時才合併；同一時間段內的多句一起顯示及播放。">
-                                            <input type="checkbox" checked={useReferenceSentences} onChange={event => setUseReferenceSentences(event.target.checked)} />原文完整句
-                                        </label>
-                                        {subtitles[currentIndex]?.referenceSentenceGroup && (subtitles[currentIndex]?.sourceCues?.length || 0) > 1 && <span>已合併 {subtitles[currentIndex].sourceCues.length} 段字幕</span>}
-                                        {currentSubtitlePresentation?.autoCompletedPrefix && <span>依完整句補回：{currentSubtitlePresentation.autoCompletedPrefix}</span>}
-                                        {subtitleReadingState?.pending && subtitleReadingState.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && !currentSubtitleProjection?.aligned && <span role="status">正在比對讀音與表記…</span>}
-                                        {referenceSubtitleCorrectionEnabled && currentSubtitlePresentation?.referenceTextApplied && <span>{currentSubtitlePresentation.retainedCaptionWordBoundaries?'依原文標點・保留原字幕分詞':'依原文與標點'}</span>}
-                                        {referenceSubtitleCorrectionEnabled && currentSubtitlePresentation?.provisionalReviewCount > 0 &&
-                                            <span role="status">已對齊，{currentSubtitlePresentation.provisionalReviewCount} 處文字差異待確認</span>}
-                                        {referenceSubtitleCorrectionEnabled && currentSubtitlePresentation?.originalReviewCount > 0 &&
-                                            <span>依原字幕 {currentSubtitlePresentation.originalReviewCount} 處</span>}
-                                        {referenceSubtitleCorrectionEnabled && currentSubtitlePresentation?.changed && <span aria-label="參照校正說明" title={`原字幕：${currentSubtitlePresentation.raw}\n${currentSubtitlePresentation.edits.map(edit => edit.kind === 'duplicate' ? `刪除重複：${edit.from}` : edit.kind === 'extra' ? `刪除多字：${edit.from}` : edit.kind === 'omission' ? `補回：${edit.to}` : `${edit.from} → ${edit.to}`).join('；')}`}>{currentSubtitlePresentation.provisionalReviewCount > 0 ? `暫依文本 ${currentSubtitlePresentation.provisionalReviewCount} 處` : `已校正 ${currentSubtitlePresentation.edits.length} 處`}</span>}
                                     </div>
-                                )}
-                                {isTopPanelDocumentMode && currentSubtitlePresentation?.candidates?.length > 1 && (
-                                    <details className="mb-2 text-left text-xs text-slate-600" aria-label="文本對齊候選">
-                                        <summary className="cursor-pointer">{currentSubtitlePresentation.candidateCount} 個不同位置的候選（展開查看）</summary>
-                                        <ol className="list-decimal pl-5 space-y-2 mt-2">
-                                            {currentSubtitlePresentation.candidates.map((candidate,index)=>(
-                                                <li key={index}>
-                                                    <div>文本第 {candidate.ranges[0].sourceLine+1} 行，第 {candidate.ranges[0].start+1} 字元起；比對代價 {candidate.cost}</div>
-                                                    <div>{candidate.text}</div>
-                                                </li>
-                                            ))}
-                                        </ol>
-                                    </details>
-                                )}
-                                {referenceSubtitleActive && referenceSubtitleCorrectionEnabled && !isSubtitleBlankMode && (
-                                    <div className="flex flex-wrap justify-center gap-2 text-[11px] text-slate-600">
-                                        {[...(currentSubtitlePresentation?.boundaryOmissions || []), ...(currentSubtitlePresentation?.reviewDifferences || [])].map(suggestion => (
-                                            <span key={suggestion.signature} className="inline-flex flex-wrap items-center justify-center gap-1">
-                                                <button type="button" onClick={() => confirmReferenceBoundary(suggestion)}
-                                                    title={suggestion.side === 'difference' ? '確認使用對照文本作為字幕與聽寫答案' : '確認音檔有說這些字後再補回'}
-                                                    className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-blue-700">
-                                                    {suggestion.side === 'difference' ? '文字差異：' : suggestion.side === 'leading' ? '句首可能漏字：' : '句尾可能漏字：'}{suggestion.text} · {suggestion.side === 'difference' ? '確認採用文本' : '補回'}
-                                                </button>
-                                                {suggestion.side === 'difference' && <button type="button"
-                                                    onClick={() => useOriginalReferenceDifference(suggestion)}
-                                                    disabled={!currentSubtitlePresentation?.provisionalReviewSignatures?.includes(suggestion.signature)}
-                                                    title="這一處改回原聽寫內容，並記住本句的選擇"
-                                                    className="rounded-full border border-slate-300 px-2 py-0.5 disabled:text-slate-400">
-                                                    {currentSubtitlePresentation?.provisionalReviewSignatures?.includes(suggestion.signature) ? '照原字幕' : '已照原字幕'}
-                                                </button>}
+                                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                        {/^ja/i.test(trackLanguage) && <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="填空時仍須點擊才顯示">
+                                            <input type="checkbox" checked={showFurigana} onChange={event=>setShowFurigana(event.target.checked)} />日文讀音
+                                        </label>}
+                                        {isTopPanelDocumentMode && <>
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                                                <input type="checkbox" checked={referenceSubtitleCorrectionEnabled} onChange={event=>setReferenceSubtitleCorrectionEnabled(event.target.checked)} />參照校正字幕
+                                            </label>
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="以字幕檔時間為準。只有原文完整句橫跨相鄰字幕時才合併；同一時間段內的多句一起顯示及播放。">
+                                                <input type="checkbox" checked={useReferenceSentences} onChange={event=>setUseReferenceSentences(event.target.checked)} />原文完整句
+                                            </label>
+                                            <span role="status" aria-label="本句文本對照狀態" aria-live="polite" title={subtitleReferenceStatus.text}
+                                                className={`whitespace-nowrap text-[11px] ${subtitleReferenceStatus.tone}`}>
+                                                {currentSubtitlePresentation?.reviewDifferences?.length > 0 && referenceSubtitleCorrectionEnabled
+                                                    ? (currentSubtitlePresentation.provisionalReviewCount ? `待確認 ${currentSubtitlePresentation.provisionalReviewCount} 處` : '已依原字幕')
+                                                    : subtitleReadingState?.pending && subtitleReadingState.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && !currentSubtitleProjection?.aligned
+                                                        ? '比對讀音中…' : subtitleReferenceStatus.text}
                                             </span>
-                                        ))}
-                                        {(currentSubtitlePresentation?.acceptedBoundaryCount > 0 || currentSubtitlePresentation?.acceptedReviewCount > 0) && <button type="button"
-                                            onClick={undoReferenceConfirmations}
-                                            className="rounded-full border border-slate-200 px-2 py-0.5">{currentSubtitlePresentation?.acceptedReviewCount > 0 ? '撤銷確認' : '撤銷補字'}</button>}
+                                            {currentSubtitlePresentation?.candidates?.length > 1 && <button type="button" aria-expanded={captionPopover?.type==='candidates'}
+                                                onClick={event=>{
+                                                    const anchor=event.currentTarget;
+                                                    setCaptionPopover(previous=>previous?.type==='candidates'?null:{type:'candidates',cue:captionCue,anchor});
+                                                }} className="whitespace-nowrap text-blue-700">{currentSubtitlePresentation.candidateCount} 個候選</button>}
+                                        </>}
                                     </div>
-                                )}
+                                </div>
                                 <SubtitlePractice key={reviewPracticeKey} reviewTarget={reviewSession?.document.entries.find(entry=>entry.id===selectedReviewId && findReviewCue([subtitles[currentIndex]].filter(Boolean),entry)===0) || reviewSession?.document.entries.find(entry=>!entry.mastered && (entry.originalText===subtitles[currentIndex]?.text && Math.abs(entry.start-Number(subtitles[currentIndex]?.start))<.05 || subtitles[currentIndex]?.sourceCues?.some(cue=>cue.text===entry.originalText && Math.abs(cue.start-entry.start)<.05)))} reviewContext={reviewSession} onReviewRecord={onReviewRecord} subtitle={subtitles[currentIndex]} text={subtitleDisplayText} language={trackLanguage}
                                     furiganaSettings={furiganaSettings}
                                     furiganaReferenceRanges={currentSubtitlePresentation?.aligned ? currentSubtitlePresentation.ranges : null}
                                     contextNameHints={subtitlePracticeNameHints}
                                     correction={referenceSubtitleCorrectionEnabled ? currentSubtitlePresentation : null}
+                                    correctionOptions={correctionOptions} onCorrectionClick={openCaptionCorrection}
                                     blankMode={isSubtitleBlankMode} fontSize={fittedSubtitleFontSize}
                                     textRef={subtitleTextRef}
                                     autoFocusEnabled={!showModal && !showSettings && !showPCloudBrowser && !isSurvivalMode} />
 
-                            <div className="px-2 py-1 text-xs border-t border-slate-100" onClick={event=>event.stopPropagation()} data-subtitle-review-panel>
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                                    <button type="button" disabled={!reviewSession} onClick={()=>{setReviewRevealKey(n=>n+1);setShowReview(value=>!value);}} className="text-blue-700 disabled:opacity-40">錯題複習（{reviewSession?.document.entries.filter(e=>!e.mastered).length || 0}）</button>
-                                    <span role="status" className="text-slate-500">{reviewNotice || reviewSession?.status || folderPermissionNotice || '載入字幕後可記錄錯題'}</span>
-                                </div>
-                                {showReview && reviewSession && <div className="mt-1">
+                            </div>
+
+                            {captionPopover?.type==='review' && reviewSession && <SubtitleFloatingPanel id="subtitle-review-panel" title="錯題複習"
+                                anchor={captionPopover.anchor} onClose={closeCaptionPopover} wide>
+                                <div data-subtitle-review-panel className="text-xs">
+                                    <p role="status" className="mb-2 text-slate-600">{reviewNotice || reviewSession.status || folderPermissionNotice}</p>
+
                                     <div className="flex flex-wrap items-center gap-2">
                                         <button type="button" onClick={()=>{setReviewNotice('');window.dispatchEvent(new Event('yuban-review-flush'));void reviewSession.save();}}>儲存 JSON</button>
                                         <button type="button" onClick={()=>{
@@ -25125,11 +25353,11 @@ ${userQ}`;
                                         <label><input type="checkbox" checked={reviewOnlyPending} onChange={event=>setReviewOnlyPending(event.target.checked)}/>只看待複習</label>
                                     </div>
                                     <div className="text-slate-400 break-all">{reviewSession.filename} · 揭曉即記錄；Enter／離開句子記錄已輸入但未完成的字；打字途中不判錯。</div>
-                                    <div className="max-h-40 overflow-y-auto mt-1">
+                                    <div className="mt-1">
                                         {reviewSession.document.entries.filter(e=>!reviewOnlyPending||!e.mastered).map(entry=><div key={`${entry.id}:${reviewRevealKey}`} data-review-selected={selectedReviewId===entry.id || undefined} className={`border-t border-l-4 px-2 py-1 flex flex-wrap gap-x-2 gap-y-1 items-baseline ${selectedReviewId===entry.id?'border-l-blue-500 bg-blue-50':'border-l-transparent'}`}>
                                             <button type="button" className="text-blue-700" aria-current={selectedReviewId===entry.id?'true':undefined} onClick={()=>{
                                                 const index=findReviewCue(subtitles,entry);if(index<0){setReviewNotice('目前字幕設定找不到此時間，請確認字幕／合句設定');return;}
-                                                setSelectedReviewId(entry.id);setReviewNotice('');setReviewRevealKey(n=>n+1);setIsSubtitleBlankMode(true);setReviewPracticeKey(n=>n+1);jumpToSubtitle(index);
+                                                closeCaptionPopover();setSelectedReviewId(entry.id);setReviewNotice('');setReviewRevealKey(n=>n+1);setIsSubtitleBlankMode(true);setReviewPracticeKey(n=>n+1);jumpToSubtitle(index);
                                             }}>{formatTime(entry.start)} 複習</button>
                                             {selectedReviewId===entry.id && <span className="text-blue-700 font-semibold">目前複習</span>}
                                             <span className="inline-flex flex-wrap gap-1">{entry.words.map((word,index)=><SubtitleReviewWord key={word.key} word={word} number={index+1}/>)}</span>
@@ -25139,10 +25367,35 @@ ${userQ}`;
                                         </div>)}
                                         {!reviewSession.document.entries.some(e=>!reviewOnlyPending||!e.mastered)&&<p>尚無符合條件的錯題。複習會重新提供空白作答。</p>}
                                     </div>
-                                </div>}
-                            </div>
-
-                            </div>
+                                </div>
+                            </SubtitleFloatingPanel>}
+                            {openCaptionCorrectionOptions.length>0 && <SubtitleFloatingPanel title="字幕校正" anchor={captionPopover.anchor} onClose={closeCaptionPopover}>
+                                {openCaptionCorrectionOptions.map(({suggestion,choice})=><div key={suggestion.signature} className="space-y-1.5 border-b border-slate-100 py-1 last:border-0">
+                                    {suggestion.side==='difference' ? <div className="grid grid-cols-[auto_1fr] gap-x-2 text-xs">
+                                        <span className="text-slate-500">原字幕</span><bdi className="break-words">{suggestion.edit.from || '（無）'}</bdi>
+                                        <span className="text-slate-500">文本</span><bdi className="break-words">{suggestion.edit.to || '（刪除）'}</bdi>
+                                    </div> : <p className="text-xs">{suggestion.side==='leading'?'句首可能漏字':'句尾可能漏字'}　<bdi>{suggestion.text}</bdi></p>}
+                                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                                        <button type="button" disabled={choice==='text'} onClick={()=>selectCaptionCorrection(suggestion,'text')}
+                                            className="rounded border border-blue-200 bg-blue-50 px-2 py-1 text-blue-700 disabled:opacity-55">
+                                            {choice==='text'?'已採用文本':suggestion.side==='difference'?'採用文本':'補回'}</button>
+                                        {suggestion.side==='difference' && <button type="button" disabled={choice==='original'} onClick={()=>selectCaptionCorrection(suggestion,'original')}
+                                            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-55">{choice==='original'?'已照原字幕':'照原字幕'}</button>}
+                                        {choice && <button type="button" onClick={()=>selectCaptionCorrection(suggestion,'reset')} className="px-1 py-1 text-slate-600">重設此處</button>}
+                                    </div>
+                                </div>)}
+                            </SubtitleFloatingPanel>}
+                            {captionPopover?.type==='candidates' && captionPopover.cue===captionCue && isTopPanelDocumentMode && currentSubtitlePresentation?.candidates?.length > 1 &&
+                                <SubtitleFloatingPanel title="文本對齊候選" anchor={captionPopover.anchor} onClose={closeCaptionPopover} wide>
+                                    <ol className="list-decimal space-y-2 pl-5 text-xs">
+                                        {currentSubtitlePresentation.candidates.map((candidate,index)=><li key={index}>
+                                            <div className="text-slate-500">文本第 {candidate.ranges[0].sourceLine+1} 行，第 {candidate.ranges[0].start+1} 字元起</div>
+                                            <div dir="auto">{candidate.text}</div>
+                                        </li>)}
+                                    </ol>
+                                </SubtitleFloatingPanel>}
+                            <SubtitleStudyNotes key={studyNotesIdentity} open={showStudyNotes} onClose={closeStudyNotes}
+                                identity={studyNotesIdentity} filename={studyNotesFilename} folder={studyNotesFolder} sidecar={studyNotesSidecar} onDownload={saveBlobByBrowserDownload} />
 
                             {/* SHADOWING PROGRESS BAR */}
                             {isWaitingShadow && (

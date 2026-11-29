@@ -17,7 +17,35 @@ for (const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const source=fs.readFileSync(new URL('../'+file,import.meta.url),'utf8');
  const code=source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const tokenizeSubtitlePractice ='));
  const diff=source.slice(source.indexOf('const buildSubtitleReferenceDisplayEdits ='),source.indexOf('const applySubtitleReferenceOriginalText ='));
- const api=vm.runInNewContext(diff+code+'\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDisplayRanges,getSubtitleCorrectionDeletionMarkers,paintSubtitleReferenceCorrections})');
+ const api=vm.runInNewContext(diff+code+'\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDisplayRanges,getSubtitleCorrectionDeletionMarkers,getSubtitleReviewAnchors,paintSubtitleReferenceCorrections})');
+ test('only the related caption spans open review, including when keeping the ASR spelling: '+file,()=>{
+  const raw='お皿を洗います';
+  const options=[{suggestion:{side:'difference',signature:'first',edit:{start:1,end:2,from:'皿',to:'さら',text:'さら'}}},
+   {suggestion:{side:'difference',signature:'second',edit:{start:3,end:4,from:'洗',to:'あら',text:'あら'}}}];
+  for(const [text,first,choice] of [['おさらを　あらいます。','さら',null],['お皿を　あらいます。','皿','original']]){
+   options[0].choice=choice;
+   const projection={raw,text,changed:true,edits:api.buildSubtitleReferenceDisplayEdits(raw,text)};
+   const doc=makeDocument(),editor=doc.createElement('span'),opened=[];
+   const anchors=api.getSubtitleReviewAnchors(projection,options,text);
+   api.paintSubtitleReferenceCorrections(editor,text,projection,null,anchors,keys=>opened.push(...keys));
+   assert.equal(editor.textContent,text);
+   const buttons=flatten(editor).filter(element=>element.attributes['data-subtitle-review-trigger']);
+   assert.deepEqual(buttons.map(element=>element.textContent),[first,'あら']);
+   buttons[1].onclick({currentTarget:buttons[1],stopPropagation(){}});
+   assert.deepEqual(opened,['second']);
+  }
+ });
+ test('a missing boundary or removed word has an inline marker without copying additional text: '+file,()=>{
+  const raw='نبدأ هنا',text='هنا';
+  const projection={raw,text,changed:true,edits:[{start:0,end:5,text:'',from:'نبدأ ',kind:'extra'}]};
+  const suggestions=[{suggestion:{side:'difference',signature:'removed',edit:{start:0,end:5,text:'',from:'نبدأ ',to:''}}},
+   {suggestion:{side:'trailing',signature:'trailing',edit:{start:raw.length,end:raw.length,text:' اليوم',from:'',to:'اليوم'}}}];
+  const doc=makeDocument(),editor=doc.createElement('span');
+  api.paintSubtitleReferenceCorrections(editor,text,projection,null,api.getSubtitleReviewAnchors(projection,suggestions,text));
+  assert.equal(editor.textContent,text);
+  const buttons=flatten(editor).filter(element=>element.attributes['data-subtitle-review-trigger']);
+  assert.deepEqual(buttons.map(element=>element.textContent),['','']);
+ });
  test('comma deletion and spacing in the NHK cue never color unchanged words: '+file,()=>{
   const text='5人の日本人など5000人以上がどこにいるかわかっていません。';
   for(const raw of [text.replace('など','など、'),text.replace('など','など、 ').replace('。',' 。')]){

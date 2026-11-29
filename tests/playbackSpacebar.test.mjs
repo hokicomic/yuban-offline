@@ -10,6 +10,14 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...extra });
     const blank = { hasAttribute: name => name === 'data-subtitle-blank' };
     const editor = { hasAttribute: () => false };
+    test('floating controls and inline correction buttons keep their keyboard actions: ' + file, () => {
+        const handler = create(() => ({ enabled: true, toggle() { assert.fail('subtitle controls must retain Space'); } }));
+        for(const attribute of ['data-subtitle-floating-panel','data-subtitle-compact-controls','data-subtitle-review-trigger']){
+            const input=event(null,{target:{closest:()=>({hasAttribute:name=>name===attribute})}});
+            handler(input);
+            assert.equal(input.prevented,undefined);
+        }
+    });
     test('Space toggles normal playback from body, controls and auto-focused caption blanks: ' + file, () => {
         let playing = false, toggles = 0;
         const handler = create(() => ({ enabled: true, toggle() { playing = !playing; toggles++; } }));
