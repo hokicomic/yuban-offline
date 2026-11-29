@@ -15,7 +15,12 @@ export function parseRubyDocument(value) {
    base=entities(match[0].replace(/<(?:rt|rp)\b[^>]*>[\s\S]*?<\/(?:rt|rp)\s*>/giu,'').replace(/<[^>]*>/g,''));
   }
   const start=text.length;text+=base;
-  if(base && rubyReadingValid(reading))annotations.push({start,end:text.length,base,reading:toHiragana(reading.trim()),source:'original'});
+  if(base && rubyReadingValid(reading)) {
+   const item={start,end:text.length,base,reading:toHiragana(reading.trim()),source:'original'};
+   // A portable annotation can contain the reading of the entire token.
+   // Keep literal okurigana in the text, outside the ruby base and reading.
+   annotations.push(match[1]!==undefined && /\p{Script=Han}/u.test(base)?trimRubyOkurigana(item):item);
+  }
   cursor=match.index+match[0].length;
  }
  text+=source.slice(cursor);return {text,annotations};
@@ -102,7 +107,7 @@ function mapAlignedRuby(text, document, ranges) {
  });
 }
 
-function trimDictionaryOkurigana(item) {
+function trimRubyOkurigana(item) {
  const kana=/^[\p{Script=Hiragana}\p{Script=Katakana}ー]+/u;
  const trailing=/[ \u3000]*[\p{Script=Hiragana}\p{Script=Katakana}ー]+$/u;
  const lead=item.base.match(kana)?.[0] || '',tail=item.base.match(trailing)?.[0] || '';
@@ -147,7 +152,7 @@ export function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
  const add=items=>{for(const item of items.sort((a,b)=>(b.end-b.start)-(a.end-a.start) || a.start-b.start))if(!covered(item))result.push(item);};
  add(borrowed);
  const whole=tokens.filter(t=>validToken(t) && Array.from(t.surface_form).length>1).map(span);
- add(whole.filter(item=>!blocked.some(other=>overlaps(item,other))).map(trimDictionaryOkurigana));
+ add(whole.filter(item=>!blocked.some(other=>overlaps(item,other))).map(trimRubyOkurigana));
  // Only after whole-word sources are exhausted may a single-character ruby
  // transfer across positions, and only as an independent word, not a compound.
  const independent=token=>token.surface_form?.length===1 && token.pos_detail_1!=='数' && token.pos_detail_2!=='助数詞';

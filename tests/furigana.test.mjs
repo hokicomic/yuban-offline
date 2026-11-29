@@ -23,6 +23,17 @@ test('non-Japanese text, combining characters and RTL retain their exact plain t
  assert.equal(parseRubyDocument('<ruby>&amp;字<rt>じ</rt></ruby>').text,'&字');
  assert.equal(parseRubyDocument('｜東京《<script>alert(1)</script>》').annotations.length,0);
 });
+test('portable whole-token readings match the website ruby span without duplicating visible kana',()=>{
+ const native='😀太陽が｜話し《はなし》ていました。｜走っ《はしっ》て｜食べ《たべ》た。｜お話《おはなし》を聞く。';
+ const website='😀太陽が<ruby>話<rt>はな</rt></ruby>していました。<ruby>走<rt>はし</rt></ruby>って<ruby>食<rt>た</rt></ruby>べた。お<ruby>話<rt>はなし</rt></ruby>を聞く。';
+ const doc=parseRubyDocument(native);
+ assert.deepEqual(doc,parseRubyDocument(website));
+ assert.deepEqual(doc.annotations.map(item=>[item.base,item.reading]),[['話','はな'],['走','はし'],['食','た'],['話','はなし']]);
+ for(const item of doc.annotations)assert.equal(doc.text.slice(item.start,item.end),item.base);
+ const alreadyShort=parseRubyDocument('｜話《はな》して、｜話《はなし》を聞く。');
+ assert.deepEqual(alreadyShort.annotations.map(item=>item.reading),['はな','はなし']);
+ assert.equal(parseRubyDocument('｜おはよう《おはよう》').annotations[0].reading,'おはよう');
+});
 test('original reading overrides dictionary; explicit occurrence edit overrides original',()=>{
  const doc=parseRubyDocument('｜日本人《にっぽんじん》と猫。');
  const tokenizer={tokenize:()=>[{surface_form:'日本人',word_position:1,reading:'ニホンジン'},{surface_form:'猫',word_position:5,reading:'ネコ'}]};
@@ -57,6 +68,15 @@ test('reading mode renders semantic ruby from original while disabled mode retai
  assert.match(html,/にっぽんじん/);
  const disabled=renderToStaticMarkup(React.createElement(View,{text:doc.text,settings:{enabled:false,document:doc}}));
  assert.equal(disabled,doc.text);
+});
+test('subtitle projects a downloaded full-token reading onto the kanji alone',()=>{
+ const doc=parseRubyDocument('ある日、空の上で、北風と太陽が｜話し《はなし》ていました。');
+ const text=doc.text;
+ const html=renderToStaticMarkup(React.createElement(View,{text,settings:{enabled:true,document:doc},
+  referenceRanges:[{sourceLine:0,start:0,end:text.length,text}]}));
+ assert.match(html,/<ruby[^>]*data-furigana-source="original"[^>]*><span[^>]*>話<\/span>/);
+ assert.match(html,/>はな<\/button><\/rt><\/ruby>していました。/);
+ assert.doesNotMatch(html,/はなし/);
 });
 test('blank context projects the correct polyphonic occurrence',()=>{
  const doc=parseRubyDocument('毎月｜一日《ついたち》に来る。今日は｜一日《いちにち》休む。');
