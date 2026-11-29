@@ -571,7 +571,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.331 · short-reading-context";
+const APP_VERSION = "v5.332 · multi-reading-reference-alignment";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8038,6 +8038,29 @@ const addJapaneseIterationEvidence = (text,readings) => readings.map(item=>{
         return {...item,end:item.end+1,base:item.base+'々',reading:item.reading+item.reading,source:'iteration-candidate'};
     return item;
 });
+const getJapaneseCueReadingKeys = (text,tokens,readings,fold) => {
+    const variants=[readings];
+    const limit=64;
+    for(const token of tokens){
+        if(token.wholeCandidate || token.unresolvedCompound || token.numericCompound || token.pos_detail_1==='固有名詞' ||
+            !token.dictionaryReadings?.length || !/\p{Script=Han}/u.test(token.surface_form) || /\p{N}/u.test(token.surface_form))continue;
+        const base=token.surface_form,start=token.word_position-1,end=start+base.length;
+        if(text.slice(start,end)!==base)continue;
+        const current=readings.filter(item=>item.start<end && item.end>start);
+        if(!current.length || current.some(item=>item.start<start || item.end>end))continue;
+        const alternates=[...new Set(token.dictionaryReadings.map(fold))]
+            .filter(reading=>reading!==fold(token.reading || '') && /^[\p{Script=Hiragana}\p{M}ー]+$/u.test(reading));
+        if(!alternates.length)continue;
+        const expanded=variants.flatMap(items=>alternates.map(reading=>[
+            ...items.filter(item=>item.end<=start || item.start>=end),{base,start,end,reading}
+        ]));
+        variants.push(...expanded.slice(0,limit-variants.length));
+        if(variants.length>=limit)break;
+    }
+    if(variants.length===1)return [];
+    const keys=[...new Set(variants.map(items=>normalizeSubtitleReading(text,items,fold).key))];
+    return keys.slice(1);
+};
 const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourceLine=-1) => {
     let entries=index.entries || [];
     if(entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000) {
@@ -8053,9 +8076,18 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
     const tokens=await tokenizer.tokenize(text);
     const reference=addJapaneseIterationEvidence(text,buildFuriganaReadings(text,{text,annotations}, {tokenize:()=>tokens}));
     const referenceReadings=new Map(rows.map(row=>[row.sourceLine,reference.filter(item=>item.start>=row.at && item.end<=row.at+row.raw.length).map(item=>({...item,start:item.start-row.at,end:item.end-row.at}))]));
-    const cueReadings=new Map();
-    for(const cue of cues){const raw=cue?.text || '';if(!raw || cueReadings.has(raw) || raw.length>3000)continue;const tokens=await tokenizer.tokenize(raw);cueReadings.set(raw,addJapaneseIterationEvidence(raw,buildFuriganaReadings(raw,{text:'',annotations:[],libraryAnnotations:document.annotations},{tokenize:()=>tokens})));}
-    return {referenceReadings,cueReadings,fold:value=>value.normalize('NFC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60))};
+    const cueReadings=new Map(),cueReadingKeys=new Map();
+    const fold=value=>value.normalize('NFC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60));
+    for(const cue of cues){
+        const raw=cue?.text || '';
+        if(!raw || cueReadings.has(raw) || raw.length>3000)continue;
+        const tokens=await tokenizer.tokenize(raw);
+        const readings=addJapaneseIterationEvidence(raw,buildFuriganaReadings(raw,{text:'',annotations:[],libraryAnnotations:document.annotations},{tokenize:()=>tokens}));
+        cueReadings.set(raw,readings);
+        const alternatives=getJapaneseCueReadingKeys(raw,tokens,readings,fold);
+        if(alternatives.length)cueReadingKeys.set(raw,alternatives);
+    }
+    return {referenceReadings,cueReadings,cueReadingKeys,fold};
 };
 
 const createUnicodeSubtitleReferenceResolver = searchIndex => {
@@ -8091,7 +8123,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         if((after.length && afterIndex<0)||(before.length && beforeIndex<0))return {reason:'invalid_adjacent_boundary'};
         if(afterIndex>=0){while(offsets[afterIndex+1]?.end===offsets[afterIndex]?.end && offsets[afterIndex+1]?.sourceLine===offsets[afterIndex]?.sourceLine)afterIndex++;afterIndex++;while(sequence[afterIndex]===' ')afterIndex++;}
         if(beforeIndex>=0)while(sequence[beforeIndex-1]===' ')beforeIndex--;
-        const candidates=[];
+        const candidates=[],seenSpans=new Set();
         const insideWord=(left,right)=>left && right && !unspaced.test(left+right) &&
             /[\p{L}\p{M}\p{N}]$/u.test(left) && /^[\p{L}\p{M}\p{N}]/u.test(right);
         const endsAtSentenceBoundaries=(first,last)=>{
@@ -8101,9 +8133,11 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 (!suffix || /^\p{Sentence_Terminal}/u.test(suffix));
         };
 
-        for(let start=sequence.indexOf(query);start>=0;start=sequence.indexOf(query,start+1)) {
-            const end=start+query.length,first=offsets[start],last=offsets[end-1];
+        const queries=[query,...(profile?.cueReadingKeys?.get(raw) || [])];
+        for(const key of queries) for(let start=sequence.indexOf(key);start>=0;start=sequence.indexOf(key,start+1)) {
+            const end=start+key.length,first=offsets[start],last=offsets[end-1],spanKey=`${start}:${end}`;
             if(!first || !last || (after.length && start!==afterIndex) || (before.length && end!==beforeIndex))continue;
+            if(seenSpans.has(spanKey))continue;
             if(insideWord(sequence[start-1],sequence[start]) && offsets[start-1]?.sourceLine===first.sourceLine && offsets[start-1]?.end===first.start)continue;
             if(insideWord(sequence[end-1],sequence[end]) && offsets[end]?.sourceLine===last.sourceLine && last.end===offsets[end]?.start)continue;
             // Do not match only half a compatibility ligature or surrogate pair.
@@ -8111,7 +8145,8 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(offsets[end]?.sourceLine===last.sourceLine && offsets[end]?.end===last.end)continue;
             // A short homophone may match inside unrelated prose. Require
             // the complete spoken span and an actual text boundary at each end.
-            if(shortReading && !endsAtSentenceBoundaries(first,last))continue;
+            const completeSpan=Boolean(profile && endsAtSentenceBoundaries(first,last));
+            if((shortReading || key!==query) && !completeSpan)continue;
             if(sequential && sourceLine>=0 && (first.sourceLine<sourceLine-1 || first.sourceLine>sourceLine+48))continue;
             const ranges=[];
             for(let i=start;i<end;i++) {
@@ -8121,7 +8156,8 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 else ranges.push({sourceLine:unit.sourceLine,start:unit.start,end:unit.end});
             }
             ranges.forEach(range=>range.text=lineTexts.get(range.sourceLine).slice(range.start,range.end));
-            candidates.push({ranges,cost:0,text:ranges.map(range=>range.text).join('\n')});
+            seenSpans.add(spanKey);
+            candidates.push({ranges,cost:0,text:ranges.map(range=>range.text).join('\n'),completeSpan});
             if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
         }
         // Strong unchanged context can locate a long Unicode sentence even
@@ -8218,7 +8254,9 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         const reference=cleanSubtitleMarkdown(getSubtitleReferenceSentenceText(selected.ranges,lineTexts));
         if(profile) {
             const differences=getSubtitleSpanDifferences(raw,reference);
-            if(!differences || differences.agreement<0.65)return {reason:'insufficient_reading_context'};
+            // Exact pronunciation across a complete span can establish location
+            // even when several spellings differ. Edits still require review.
+            if(!differences || (differences.agreement<0.65 && !selected.completeSpan))return {reason:'insufficient_reading_context'};
             const reviewDifferences=differences.edits.map(edit=>({side:'difference',text:`${edit.from || '缺字'} → ${edit.to || '刪除'}`,signature:JSON.stringify(['reading-context',selected.ranges,edit]),edit}));
             return {text:raw,aligned:true,trusted:!reviewDifferences.length,changed:false,edits:[],ranges:selected.ranges,referenceText:reference,
                 alignmentMethod:'reading_context',reviewDifferences,boundaryOmissions:[]};

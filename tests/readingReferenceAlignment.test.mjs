@@ -154,6 +154,34 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   assert.equal(api.applySubtitleReferencePreference(run(plain)).text,plain);
   assert.notEqual(run('大家說前面有河可以走。',3).aligned,true,'an internal phrase by itself is insufficient');
  });
+ test('all five consecutive cues align with repeated homophones, spelling changes and alternate readings: '+file,async()=>{
+  const blocks=[
+   ['綺麗な花ですね綺麗な花ですか言いえ花です綺麗な花です','きれいな｜花《はな》ですね。\n\nきれいな｜鼻《はな》ですか？\n\nいいえ、｜花《はな》です。きれいな｜花《はな》です。'],
+   ['旅を吐きます 旅ですか 言いえ旅です旅を吐きます','｜足袋《たび》を　はきます。\n\n｜旅《たび》ですか？\n\nいいえ、｜足袋《たび》です。｜足袋《たび》を　はきます。'],
+   ['雨が降ります','｜雨《あめ》が｜降《お》ります。'],
+   ['雨が降りますか 言いえ雨です雨が降ります','｜飴《あめ》が｜降《ふ》りますか？\n\nいいえ、｜雨《あめ》です。｜雨《あめ》が｜降《ふ》ります。'],
+   ['日本語には同じ音の言葉がたくさんあります難しいですか面白いですか','｜日本語《にほんご》には、｜同《おな》じ｜音《おと》の｜言葉《ことば》が　たくさん　あります。\n\nむずかしいですか？　おもしろいですか？']
+  ];
+  const document=ruby.parseRubyDocument('[原文]\n'+blocks.map(([,ref])=>ref).join('\n\n'));
+  const index=api.buildKnowledgeOriginalSearchIndex(document.text);
+  const cues=blocks.map(([text],i)=>({text,start:i*5,end:i*5+4}));
+  const timed=practiceTimeline(cues,index);
+  assert.deepEqual(timed,cues);
+  let sourceLine=-1;
+  for(const [i,[raw,ref]] of blocks.entries()){
+   const profile=await api.prepareSubtitleReadingProfile(index,document,timed.slice(Math.max(0,i-1),i+2),tokenizer);
+   const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+   if(i===2)assert.equal(resolver.resolve(timed[i]).reason,'ambiguous','repeated lines need a neighbor');
+   if(i===3)assert.notEqual(api.createSubtitleReferenceResolver({...index,readingProfile:{...profile,cueReadingKeys:new Map()}}).resolve(timed[i]).aligned,true);
+   const result=resolver.resolveWithNeighbours(timed[i],timed[i-1],timed[i+1],{sourceLine,sequential:sourceLine>=0});
+   assert.equal(result.aligned,true,raw+' '+JSON.stringify(result));
+   assert.equal(result.ranges[0].sourceLine,[1,7,13,15,19][i]);
+   sourceLine=result.ranges.at(-1).sourceLine;
+   assert.equal(result.raw,raw);
+   assert.equal(api.applySubtitleReferencePreference(result).text,ruby.parseRubyDocument(ref).text);
+   assert.equal(result.reviewDifferences.length>0,i!==2,'pronunciation alone must not confirm spelling changes');
+  }
+ });
  test('homophones locate for review but negation, dates and repeated locations stay protected: '+file,async()=>{
   const ref='おばあさんは川へ｜洗濯《せんたく》に行きました。';
   const raw='おばあさんは川へ選択に行きました';
