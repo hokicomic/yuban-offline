@@ -911,7 +911,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.339 · portable-study-notes";
+const APP_VERSION = "v5.340 · study-note-reading-position";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11659,10 +11659,26 @@ const getSubtitlePanelViewport = win => {
     return {left:viewport?.offsetLeft || 0,top:viewport?.offsetTop || 0,width:viewport?.width || win.innerWidth,height:viewport?.height || win.innerHeight};
 };
 
-const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false,resizable=false}) => {
-    const panel = useRef(null), clearDrag = useRef(null), dragged = useRef(null);
+const readStudyNotePreference = key => {
+    try{return key ? JSON.parse(localStorage.getItem(key)) : null;}catch(_){return null;}
+};
+const writeStudyNotePreference = (key,value) => {
+    if(!key)return;
+    try{localStorage.setItem(key,JSON.stringify(value));}catch(_){}
+};
+const getStoredSubtitlePanelLayout = value => {
+    const {position,size}=value || {};
+    return {
+        position:Number.isFinite(position?.x) && Number.isFinite(position?.y) ? position : null,
+        size:Number.isFinite(size?.width) && Number.isFinite(size?.height) && size.width>0 && size.height>0 ? size : null
+    };
+};
+
+const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false,resizable=false,layoutKey}) => {
+    const [initialLayout] = useState(()=>getStoredSubtitlePanelLayout(readStudyNotePreference(layoutKey)));
+    const panel = useRef(null), clearDrag = useRef(null), dragged = useRef(initialLayout.position);
     const [position,setPosition] = useState(null);
-    const [size,setSize] = useState(null);
+    const [size,setSize] = useState(initialLayout.size), preferredSize=useRef(initialLayout.size);
     const place = useCallback(()=>{
         const node=panel.current, win=node?.ownerDocument.defaultView;
         if(!win)return;
@@ -11674,8 +11690,18 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
         node.style.maxWidth=`${Math.max(0,frame.width-16)}px`;
         const next=getSubtitlePanelPosition(frame,node.getBoundingClientRect(),anchorRect,dragged.current,movable);
         setPosition(previous=>previous?.x===next.x && previous?.y===next.y?previous:next);
-        if(dragged.current)dragged.current=next;
     },[anchor,movable,wide,resizable]);
+    const rememberLayout = () => {
+        const node=panel.current,win=node?.ownerDocument.defaultView;
+        if(!layoutKey || !win)return;
+        const frame=getSubtitlePanelViewport(win);
+        const measured=preferredSize.current
+            ? getSubtitlePanelResize(frame,preferredSize.current.width,preferredSize.current.height) : node.getBoundingClientRect();
+        const next=getSubtitlePanelPosition(frame,measured,null,dragged.current,movable);
+        dragged.current=next;
+        writeStudyNotePreference(layoutKey,{position:next,size:preferredSize.current});
+        place();
+    };
     React.useLayoutEffect(()=>{
         const node=panel.current, doc=node?.ownerDocument, win=doc?.defaultView;
         if(!open || !win)return;
@@ -11704,15 +11730,20 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
         if(event.button!==0)return;
         const node=panel.current,win=node.ownerDocument.defaultView,rect=node.getBoundingClientRect();
         const {pointerId,clientX,clientY}=event;
+        let changed=false;
         const move=next=>{
             if(next.pointerId!==pointerId)return;
+            if(!changed && next.clientX===clientX && next.clientY===clientY)return;
+            changed=true;
             action(rect,next.clientX-clientX,next.clientY-clientY);
         };
-        const stop=()=>{
+        const stop=next=>{
+            if(next && next.pointerId!==pointerId)return;
             win.removeEventListener('pointermove',move);
             win.removeEventListener('pointerup',stop);
             win.removeEventListener('pointercancel',stop);
             clearDrag.current=null;
+            if(next && changed)rememberLayout();
         };
         clearDrag.current?.();
         clearDrag.current=stop;
@@ -11727,7 +11758,8 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
     };
     const resizePanel = (rect,dx,dy) => {
         dragged.current ||= {x:rect.left,y:rect.top};
-        setSize(getSubtitlePanelResize(getSubtitlePanelViewport(panel.current.ownerDocument.defaultView),rect.width+dx,rect.height+dy));
+        preferredSize.current=getSubtitlePanelResize(getSubtitlePanelViewport(panel.current.ownerDocument.defaultView),rect.width+dx,rect.height+dy);
+        setSize(preferredSize.current);
     };
     if(!open)return null;
     return <section ref={panel} id={id} tabIndex={-1} role="dialog" aria-label={title} data-subtitle-floating-panel
@@ -11749,7 +11781,7 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
                 onKeyDown={event=>{
                     const delta={ArrowLeft:[-24,0],ArrowRight:[24,0],ArrowUp:[0,-24],ArrowDown:[0,24]}[event.key];
                     if(!delta)return;
-                    event.preventDefault();resizePanel(panel.current.getBoundingClientRect(),...delta);
+                    event.preventDefault();resizePanel(panel.current.getBoundingClientRect(),...delta);rememberLayout();
                 }}><Maximize2 size={14} aria-hidden="true" /></button>
         </div>}
     </section>;
@@ -11786,9 +11818,48 @@ const saveSubtitleStudyNote = async (folder, filename, baseline, text) => {
     return 'saved';
 };
 
+const STUDY_NOTE_LAYOUT_KEY='yuban-study-note-layout-v1';
+const STUDY_NOTE_READING_BLOCKS='h1,h2,h3,h4,h5,h6,p,li,pre,tr,hr';
+const getStudyNoteBlockKey = block => reviewHash(block.textContent.trim().replace(/\s+/gu,' '));
+const getStudyNoteReadingPosition = (reader,blocks) => {
+    const top=reader.getBoundingClientRect().top+reader.clientTop;
+    let index=blocks.findIndex(block=>block.getBoundingClientRect().bottom>top);
+    if(index<0)return {scrollTop:reader.scrollTop};
+    // Prefer the visible paragraph or nested list item inside a long list.
+    for(let next=index+1;next<blocks.length && blocks[index].contains(blocks[next]);next++){
+        const rect=blocks[next].getBoundingClientRect();
+        if(rect.top>top)break;
+        if(rect.bottom>top)index=next;
+    }
+    const block=blocks[index],rect=block.getBoundingClientRect();
+    return {index,key:getStudyNoteBlockKey(block),relative:Math.max(0,Math.min(1,(top-rect.top)/Math.max(1,rect.height))),scrollTop:reader.scrollTop};
+};
+const restoreStudyNoteReadingPosition = (reader,blocks,saved) => {
+    if(!Number.isFinite(saved?.scrollTop))return;
+    if(saved.scrollTop<=0){reader.scrollTop=0;return;}
+    const savedIndex=saved.index;
+    let block=Number.isSafeInteger(savedIndex)?blocks[savedIndex]:null;
+    if(block && getStudyNoteBlockKey(block)!==saved.key)block=null;
+    if(!block && saved.key){
+        let distance=Infinity;
+        blocks.forEach((candidate,index)=>{
+            const delta=Math.abs(index-(savedIndex || 0));
+            if(delta<distance && getStudyNoteBlockKey(candidate)===saved.key){block=candidate;distance=delta;}
+        });
+    }
+    if(!block){reader.scrollTop=saved.scrollTop;return;}
+    const rect=block.getBoundingClientRect();
+    const relative=Number.isFinite(saved.relative)?Math.max(0,Math.min(1,saved.relative)):0;
+    reader.scrollTop+=rect.top-reader.getBoundingClientRect().top-reader.clientTop+rect.height*relative;
+};
+
 const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDownload}) => {
     const storageKey='yuban-study-note:'+identity;
+    const readingKey='yuban-study-note-reading-v1:'+identity;
     const editorRef=useRef(null), mounted=useRef(false);
+    const readerRef=useRef(null), readerLayout=useRef(null), pendingReading=useRef(null);
+    const [initialReading]=useState(()=>readStudyNotePreference(readingKey));
+    const readingPosition=useRef(initialReading);
     const [note,setNote]=useState(()=>{
         try{const value=JSON.parse(localStorage.getItem(storageKey));if(typeof value?.text==='string')return value;}catch(_){}
         return {text:'',baseline:null};
@@ -11797,6 +11868,7 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
     const [mode,setMode]=useState('read'), [status,setStatus]=useState('');
     const loaded=loadedSource?.folder===folder && loadedSource?.sidecar===sidecar && loadedSource?.filename===filename;
     useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
+    useEffect(()=>{if(!open)setMode('read');},[open]);
     const store=useCallback(value=>{
         try{localStorage.setItem(storageKey,JSON.stringify(value));return true;}catch(_){return false;}
     },[storageKey]);
@@ -11862,9 +11934,53 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         finally{setSaving(false);}
     };
     const editing=mode==='edit' || !note.text, busy=!loaded || saving || importing;
-    const preview=useMemo(()=>open && !editing ? renderStudyNoteMarkdown(note.text) : '',[open,editing,note.text]);
+    // Keep the rendered block nodes stable during playback and viewport updates.
+    const preview=useMemo(()=>({__html:open && !editing ? renderStudyNoteMarkdown(note.text) : ''}),[open,editing,note.text]);
+    const flushReadingPosition=useCallback(()=>{
+        const pending=pendingReading.current;
+        if(!pending)return;
+        pending.win.clearTimeout(pending.timer);
+        pendingReading.current=null;
+        writeStudyNotePreference(readingKey,readingPosition.current);
+    },[readingKey]);
+    React.useLayoutEffect(()=>{
+        const reader=readerRef.current,doc=reader?.ownerDocument,win=doc?.defaultView;
+        if(!loaded || !open || editing || !win)return;
+        const blocks=Array.from(reader.querySelectorAll(STUDY_NOTE_READING_BLOCKS));
+        const layout={reader,blocks,width:reader.clientWidth,height:reader.clientHeight,restoredTop:null};
+        readerLayout.current=layout;
+        const restore=()=>{
+            restoreStudyNoteReadingPosition(reader,blocks,readingPosition.current);
+            layout.restoredTop=reader.scrollTop;
+        };
+        restore();
+        const observer=typeof win.ResizeObserver==='function'?new win.ResizeObserver(()=>{
+            if(reader.clientWidth===layout.width && reader.clientHeight===layout.height)return;
+            layout.width=reader.clientWidth;layout.height=reader.clientHeight;restore();
+        }):null;
+        observer?.observe(reader);
+        const pause=()=>{if(doc.visibilityState==='hidden')flushReadingPosition();};
+        doc.addEventListener('visibilitychange',pause);
+        win.addEventListener('pagehide',flushReadingPosition);
+        return ()=>{
+            flushReadingPosition();observer?.disconnect();readerLayout.current=null;
+            doc.removeEventListener('visibilitychange',pause);
+            win.removeEventListener('pagehide',flushReadingPosition);
+        };
+    },[loaded,open,editing,preview,flushReadingPosition]);
+    const rememberReadingPosition=event=>{
+        const reader=event.currentTarget,layout=readerLayout.current;
+        if(layout?.reader!==reader || layout.restoredTop===reader.scrollTop ||
+            layout.width!==reader.clientWidth || layout.height!==reader.clientHeight)return;
+        layout.restoredTop=null;
+        readingPosition.current=getStudyNoteReadingPosition(reader,layout.blocks);
+        if(!pendingReading.current){
+            const win=reader.ownerDocument.defaultView;
+            pendingReading.current={win,timer:win.setTimeout(flushReadingPosition,180)};
+        }
+    };
     const modeStyle=active=>`rounded px-2 py-1 ${active?'bg-blue-100 text-blue-800':'hover:bg-slate-100'}`;
-    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} movable resizable>
+    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} layoutKey={STUDY_NOTE_LAYOUT_KEY} movable resizable>
         <style>{STUDY_NOTE_MARKDOWN_STYLE}</style>
         <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1 text-xs">
             <div className="flex gap-1" aria-label="筆記模式">
@@ -11878,7 +11994,8 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         {editing ? <textarea ref={editorRef} aria-label="筆記內容" value={note.text} readOnly={busy} rows={5} dir="auto" onPaste={pasteFormatted}
             onChange={event=>{setMode('edit');changeText(event.target.value,'草稿已保留於此瀏覽器。');}}
             className="block w-full min-h-[4rem] flex-1 resize-none rounded border border-slate-300 px-2 py-1.5 text-base leading-relaxed" />
-            : <article dir="auto" aria-label="筆記閱讀" className="study-note-markdown min-h-[4rem] flex-1 overflow-auto pr-1" dangerouslySetInnerHTML={{__html:preview}} />}
+            : <article ref={readerRef} onScroll={rememberReadingPosition} dir="auto" aria-label="筆記閱讀"
+                className="study-note-markdown min-h-[4rem] flex-1 overflow-auto pr-1" style={{overflowAnchor:'none'}} dangerouslySetInnerHTML={preview} />}
         <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2 text-xs">
             <button type="button" onClick={save} disabled={busy} className="rounded bg-blue-700 px-2 py-1 text-white disabled:opacity-50">儲存</button>
             <button type="button" onClick={download} disabled={busy} className="rounded border border-slate-300 px-2 py-1">下載副本</button>

@@ -9,8 +9,8 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
     const folders=new WeakMap();
     const api=vm.runInNewContext(slice('const getSubtitlePanelPosition =','const SubtitleFloatingPanel =')+
         slice('const findSubtitleStudyNoteFile =','const SubtitleStudyNotes =')+
-        '\n({getSubtitlePanelPosition,getSubtitlePanelResize,findSubtitleStudyNoteFile,readSubtitleStudyNote,saveSubtitleStudyNote})',
-        {mp3SourceFolderHandles:folders});
+        '\n({getSubtitlePanelPosition,getSubtitlePanelResize,getStoredSubtitlePanelLayout,getStudyNoteReadingPosition,restoreStudyNoteReadingPosition,findSubtitleStudyNoteFile,readSubtitleStudyNote,saveSubtitleStudyNote})',
+        {mp3SourceFolderHandles:folders,reviewHash:text=>text});
     test('subtitle popovers fit near the trigger and dragged notes remain visible on a narrow screen: '+filename,()=>{
         const view={left:0,top:0,width:390,height:620};
         const size={width:310,height:190};
@@ -32,6 +32,37 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
         const desktop=api.getSubtitlePanelResize({width:1350,height:900},650,560);
         assert.equal(desktop.width,650);
         assert.equal(desktop.height,560);
+    });
+    test('preferred note geometry temporarily fits a narrow viewport without modifying the desktop layout: '+filename,()=>{
+        const stored={position:{x:740,y:240},size:{width:530,height:415}};
+        const layout=api.getStoredSubtitlePanelLayout(stored);
+        const frame={left:0,top:0,width:390,height:530};
+        const fitted=api.getSubtitlePanelResize(frame,layout.size.width,layout.size.height);
+        const position=api.getSubtitlePanelPosition(frame,fitted,null,layout.position,true);
+        assert.equal(position.x,8);
+        assert.equal(position.y,107);
+        assert.deepEqual(stored,{position:{x:740,y:240},size:{width:530,height:415}});
+        const broken=api.getStoredSubtitlePanelLayout({position:{x:'10',y:5},size:{width:90,height:-10}});
+        assert.equal(broken.position,null);assert.equal(broken.size,null);
+    });
+    test('note bookmarks follow the same multilingual paragraph through edits and reflow: '+filename,()=>{
+        const reader={scrollTop:150,clientTop:0,getBoundingClientRect:()=>({top:100})};
+        const block=(textContent,top,height,children=[])=>({textContent,contains:child=>children.includes(child),
+            getBoundingClientRect:()=>({top:100+top-reader.scrollTop,bottom:100+top+height-reader.scrollTop,height})});
+        const paragraph=block('日本語　中文 العربية',120,90);
+        const list=block('Other items',50,250,[paragraph]);
+        const saved=api.getStudyNoteReadingPosition(reader,[block('Title',0,50),list,paragraph]);
+        assert.equal(saved.index,2);
+        assert.equal(saved.key,'日本語 中文 العربية');
+        assert.equal(saved.relative,1/3);
+        reader.scrollTop=0;
+        const newParagraph=block('日本語 中文 العربية',270,150);
+        api.restoreStudyNoteReadingPosition(reader,[block('Inserted',0,60),newParagraph],saved);
+        assert.equal(reader.scrollTop,320);
+        api.restoreStudyNoteReadingPosition(reader,[block('Previous paragraph removed',0,450)],saved);
+        assert.equal(reader.scrollTop,150);
+        api.restoreStudyNoteReadingPosition(reader,[],{scrollTop:0});
+        assert.equal(reader.scrollTop,0);
     });
     test('read-only folder selection resolves the media sibling even with a duplicate in another folder: '+filename,async()=>{
         const media={name:'lesson.mp3',webkitRelativePath:'素材/A/lesson.mp3'};
