@@ -6,9 +6,11 @@ import vm from 'node:vm';
 for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
     const source=readFileSync(new URL('../'+filename,import.meta.url),'utf8');
     const slice=(start,end)=>source.slice(source.indexOf(start),source.indexOf(end,source.indexOf(start)));
+    const folders=new WeakMap();
     const api=vm.runInNewContext(slice('const getSubtitlePanelPosition =','const SubtitleFloatingPanel =')+
-        slice('const readSubtitleStudyNote =','const SubtitleStudyNotes =')+
-        '\n({getSubtitlePanelPosition,readSubtitleStudyNote,saveSubtitleStudyNote})');
+        slice('const findSubtitleStudyNoteFile =','const SubtitleStudyNotes =')+
+        '\n({getSubtitlePanelPosition,getSubtitlePanelResize,findSubtitleStudyNoteFile,readSubtitleStudyNote,saveSubtitleStudyNote})',
+        {mp3SourceFolderHandles:folders});
     test('subtitle popovers fit near the trigger and dragged notes remain visible on a narrow screen: '+filename,()=>{
         const view={left:0,top:0,width:390,height:620};
         const size={width:310,height:190};
@@ -19,6 +21,28 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
         const moved=api.getSubtitlePanelPosition(view,size,null,{x:-720,y:900},true);
         assert.equal(moved.x,8);
         assert.equal(moved.y,422);
+    });
+    test('the note resize handle respects mobile viewport dimensions and orientation changes: '+filename,()=>{
+        const tiny=api.getSubtitlePanelResize({width:200,height:152},400,400);
+        assert.equal(tiny.width,184);
+        assert.equal(tiny.height,136);
+        const phone=api.getSubtitlePanelResize({width:390,height:620},120,900);
+        assert.equal(phone.width,228);
+        assert.equal(phone.height,604);
+        const desktop=api.getSubtitlePanelResize({width:1350,height:900},650,560);
+        assert.equal(desktop.width,650);
+        assert.equal(desktop.height,560);
+    });
+    test('read-only folder selection resolves the media sibling even with a duplicate in another folder: '+filename,async()=>{
+        const media={name:'lesson.mp3',webkitRelativePath:'素材/A/lesson.mp3'};
+        const sibling={name:'lesson.mp3.yuban-notes.md',webkitRelativePath:'素材/A/lesson.mp3.yuban-notes.md',text:async ()=>'# 註記'};
+        const other={name:sibling.name,webkitRelativePath:'素材/B/lesson.mp3.yuban-notes.md'};
+        assert.equal(api.findSubtitleStudyNoteFile(media,sibling.name,[other,sibling]),sibling);
+        assert.equal(api.findSubtitleStudyNoteFile(media,sibling.name,[other]),null);
+        const home={};folders.set(media,home);folders.set(sibling,home);folders.set(other,{});
+        assert.equal(api.findSubtitleStudyNoteFile(media,sibling.name,[other,sibling]),sibling);
+        const denied={getFileHandle(){throw Object.assign(new Error('read blocked'),{name:'NotAllowedError'});}};
+        assert.equal(await api.readSubtitleStudyNote(denied,sibling.name,sibling),'# 註記');
     });
     test('learning notes load and save beside the media, protect an existing edit and support download-only browsers: '+filename,async()=>{
         const notes=new Map(),filename='lesson.mp3.yuban-notes.md';

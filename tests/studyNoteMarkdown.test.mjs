@@ -1,0 +1,46 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
+import {createRequire} from 'node:module';
+import vm from 'node:vm';
+import {renderStudyNoteMarkdown,studyNoteClipboardToMarkdown} from '../studyNoteMarkdown.mjs';
+
+const standalone=readFileSync(new URL('../語伴20260713.1-codex.js',import.meta.url),'utf8');
+const start=standalone.indexOf('// BEGIN bundled study note Markdown');
+const end=standalone.indexOf('// END bundled study note Markdown');
+const embedded=vm.runInNewContext(standalone.slice(start,end)+'\nYubanStudyNoteMarkdown');
+for(const [name,render] of [['web',renderStudyNoteMarkdown], ['Canvas',embedded.renderStudyNoteMarkdown]]){
+    test('study note Markdown supports structured multilingual content and escapes imported HTML in '+name,()=>{
+        const fixture=[
+            '## 學習メモ', '', '- **單字**', '  - *العربية*', '- [x] 完成', '',
+            '> 引用 `Café`', '', '| 名稱 | 値 |', '| --- | --- |', '| résumé | 5 |',
+            '', '```js', 'const safe = "<img>";', '```', '',
+            '[可靠連結](https://example.com/) [script](javascript:alert%281%29)',
+            '<iframe src="https://example.com"></iframe>', '![保留替代文字](https://example.com/pixel)'
+        ].join('\n');
+        const html=render(fixture);
+        assert.match(html,/<h2>學習メモ<\/h2>/u);
+        assert.match(html,/<strong>單字<\/strong>\s*<ul>/u);
+        assert.match(html,/<em>العربية<\/em>/u);
+        assert.match(html,/aria-checked="true"/u);
+        assert.match(html,/<blockquote>/u);
+        assert.match(html,/<code>Café<\/code>/u);
+        assert.match(html,/<th>名稱<\/th>/u);
+        assert.match(html,/<code class="language-js">const safe = &quot;&lt;img&gt;&quot;/u);
+        assert.match(html,/href="https:\/\/example.com\/" target="_blank" rel="noopener noreferrer"/u);
+        assert.match(html,/保留替代文字/u);
+        assert.doesNotMatch(html,/<iframe|<img|href="javascript:/u);
+    });
+}
+test('formatted browser clipboard input round-trips headings, tables and code blocks into Markdown',()=>{
+    const require=createRequire(import.meta.url);
+    const dom=createRequire(require.resolve('turndown'))('@mixmark-io/domino').createDocument();
+    const html='<h2>學習</h2><ol><li><strong>日本語</strong></li></ol><table><thead><tr><th>題</th></tr></thead><tbody><tr><td><em>值</em></td></tr></tbody></table><pre><code class="language-js">let x = 1;</code></pre><script>hidden_script();</script>';
+    const text=studyNoteClipboardToMarkdown(html,dom);
+    assert.match(text,/^## 學習/mu);
+    assert.match(text,/1\.\s+\*\*日本語\*\*/u);
+    assert.match(renderStudyNoteMarkdown(text),/<td><em>值<\/em><\/td>/u);
+    assert.match(text,/```js\nlet x = 1;/u);
+    assert.doesNotMatch(text,/hidden_script/u);
+    assert.equal(studyNoteClipboardToMarkdown('<span>plain text</span>',dom),'');
+});

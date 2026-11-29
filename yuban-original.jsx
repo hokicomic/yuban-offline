@@ -21,6 +21,7 @@ import {
 } from 'lucide-react';
 import {parseRubyDocument,loadJapaneseTokenizer,buildFuriganaReadings} from './furigana.js';
 import {FuriganaView} from './FuriganaView.jsx';
+import { renderStudyNoteMarkdown, studyNoteClipboardToMarkdown, STUDY_NOTE_MARKDOWN_STYLE } from './studyNoteMarkdown.mjs';
 import { createReviewDocument, openReviewSession, reviewHash, getReferenceDecisionCueKey, getReferenceDecisionChangeKey, getReferenceDecisionChoices, findReviewCue, getReviewPlaybackIndices, stepReviewIndex, tickReviewPlayback } from './subtitleReview.js';
 import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, getFsrsPreview, getFsrsStateLabel, getRetrievability, isDue, isFsrsScheduled, normalizeFsrsConfig } from './fsrsScheduler.js';
 
@@ -28,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.338 · compact-subtitle-controls";
+const APP_VERSION = "v5.339 · portable-study-notes";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10770,22 +10771,33 @@ const getSubtitlePanelPosition = (frame, size, anchor, dragged, preferRight) => 
     return {x:Math.max(minX,Math.min(x,maxX)),y:Math.max(minY,Math.min(y,maxY))};
 };
 
-const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false}) => {
+const getSubtitlePanelResize = (frame, width, height) => {
+    const clamp=(value,min,available)=>Math.min(Math.max(0,available),Math.max(min,value));
+    return {width:clamp(width,228,frame.width-16),height:clamp(height,168,frame.height-16)};
+};
+
+const getSubtitlePanelViewport = win => {
+    const viewport=win.visualViewport;
+    return {left:viewport?.offsetLeft || 0,top:viewport?.offsetTop || 0,width:viewport?.width || win.innerWidth,height:viewport?.height || win.innerHeight};
+};
+
+const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false,resizable=false}) => {
     const panel = useRef(null), clearDrag = useRef(null), dragged = useRef(null);
     const [position,setPosition] = useState(null);
+    const [size,setSize] = useState(null);
     const place = useCallback(()=>{
         const node=panel.current, win=node?.ownerDocument.defaultView;
         if(!win)return;
-        const viewport=win.visualViewport;
-        const frame={left:viewport?.offsetLeft || 0,top:viewport?.offsetTop || 0,width:viewport?.width || win.innerWidth,height:viewport?.height || win.innerHeight};
+        const frame=getSubtitlePanelViewport(win);
         const anchorRect=anchor?.getBoundingClientRect();
         const available=anchorRect?Math.max(anchorRect.top-frame.top,frame.top+frame.height-anchorRect.bottom)-12:frame.height-16;
-        node.style.maxHeight=`${Math.max(48,Math.min(available,frame.height*(wide ? 0.60 : 0.75)))}px`;
+        const heightLimit=resizable && node.style.height ? available : Math.min(available,frame.height*(wide ? 0.60 : 0.75));
+        node.style.maxHeight=`${Math.max(48,heightLimit)}px`;
         node.style.maxWidth=`${Math.max(0,frame.width-16)}px`;
         const next=getSubtitlePanelPosition(frame,node.getBoundingClientRect(),anchorRect,dragged.current,movable);
         setPosition(previous=>previous?.x===next.x && previous?.y===next.y?previous:next);
         if(dragged.current)dragged.current=next;
-    },[anchor,movable,wide]);
+    },[anchor,movable,wide,resizable]);
     React.useLayoutEffect(()=>{
         const node=panel.current, doc=node?.ownerDocument, win=doc?.defaultView;
         if(!open || !win)return;
@@ -10809,14 +10821,14 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
             win.visualViewport?.removeEventListener('scroll',place);
         };
     },[open,place,anchor,onClose]);
-    const startDrag = event => {
-        if(event.button!==0 || event.target.closest('button'))return;
+    React.useLayoutEffect(()=>{if(open && size)place();},[open,place,size]);
+    const startPanelGesture = (event, action) => {
+        if(event.button!==0)return;
         const node=panel.current,win=node.ownerDocument.defaultView,rect=node.getBoundingClientRect();
         const {pointerId,clientX,clientY}=event;
         const move=next=>{
             if(next.pointerId!==pointerId)return;
-            dragged.current={x:rect.left+next.clientX-clientX,y:rect.top+next.clientY-clientY};
-            place();
+            action(rect,next.clientX-clientX,next.clientY-clientY);
         };
         const stop=()=>{
             win.removeEventListener('pointermove',move);
@@ -10831,26 +10843,60 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
         win.addEventListener('pointercancel',stop);
         event.preventDefault();
     };
+    const movePanel = event => {
+        if(event.target.closest('button'))return;
+        startPanelGesture(event,(rect,dx,dy)=>{dragged.current={x:rect.left+dx,y:rect.top+dy};place();});
+    };
+    const resizePanel = (rect,dx,dy) => {
+        dragged.current ||= {x:rect.left,y:rect.top};
+        setSize(getSubtitlePanelResize(getSubtitlePanelViewport(panel.current.ownerDocument.defaultView),rect.width+dx,rect.height+dy));
+    };
     if(!open)return null;
     return <section ref={panel} id={id} tabIndex={-1} role="dialog" aria-label={title} data-subtitle-floating-panel
-        className="fixed z-[56] overflow-y-auto rounded-xl border border-slate-300 bg-white text-left text-sm font-normal text-slate-800 shadow-lg outline-none"
-        style={{left:position?.x ?? 8,top:position?.y ?? 8,width:`min(${wide? '36rem' : '20rem'}, calc(100vw - 16px))`}}
+        className={`fixed z-[56] rounded-xl border border-slate-300 bg-white text-left text-sm font-normal text-slate-800 shadow-lg outline-none ${resizable?'flex flex-col overflow-hidden':'overflow-y-auto'}`}
+        style={{left:position?.x ?? 8,top:position?.y ?? 8,width:size?.width ?? `min(${wide? '36rem' : '20rem'}, calc(100vw - 16px))`,height:size?.height}}
         onClick={event=>event.stopPropagation()}
         onKeyDown={event=>{if(event.key==='Escape' && !event.nativeEvent.isComposing){event.preventDefault();event.stopPropagation();onClose();anchor?.focus({preventScroll:true});}}}>
-        <div className={`sticky top-0 flex items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2.5 py-1 ${movable?'cursor-move select-none touch-none':''}`}
-            onPointerDown={movable?startDrag:undefined}>
+        <div className={`sticky top-0 z-10 flex shrink-0 items-center justify-between gap-2 border-b border-slate-200 bg-slate-50 px-2.5 py-1 ${movable?'cursor-move select-none touch-none':''}`}
+            onPointerDown={movable?movePanel:undefined}>
             <strong className="text-xs">{title}</strong>
             <button type="button" aria-label={`關閉${title}`} onClick={()=>{onClose();anchor?.focus({preventScroll:true});}}
                 className="rounded p-1 text-slate-600 hover:bg-slate-200"><X size={16} aria-hidden="true" /></button>
         </div>
-        <div className="p-2.5">{children}</div>
+        <div className={`p-2.5 ${resizable?'flex min-h-0 flex-1 flex-col overflow-y-auto':''}`}>{children}</div>
+        {resizable && <div className="flex shrink-0 justify-end border-t border-slate-100">
+            <button type="button" aria-label="調整筆記視窗大小" title="拖曳調整大小，也可用方向鍵"
+                className="inline-flex h-7 w-9 cursor-nwse-resize touch-none items-center justify-center text-slate-500 hover:bg-slate-100"
+                onPointerDown={event=>startPanelGesture(event,resizePanel)}
+                onKeyDown={event=>{
+                    const delta={ArrowLeft:[-24,0],ArrowRight:[24,0],ArrowUp:[0,-24],ArrowDown:[0,24]}[event.key];
+                    if(!delta)return;
+                    event.preventDefault();resizePanel(panel.current.getBoundingClientRect(),...delta);
+                }}><Maximize2 size={14} aria-hidden="true" /></button>
+        </div>}
     </section>;
+};
+
+const findSubtitleStudyNoteFile = (media, filename, files) => {
+    if(!media)return null;
+    const filenameKey=filename.normalize('NFC').toLowerCase();
+    const parent=file=>String(file.webkitRelativePath || file.pCloudPath || '').split('/').slice(0,-1).join('/').normalize('NFC');
+    const matches=files.filter(file=>{
+        if(file.name.normalize('NFC').toLowerCase()!==filenameKey || Boolean(file.isRemotePCloud)!==Boolean(media.isRemotePCloud))return false;
+        const mediaFolder=mp3SourceFolderHandles.get(media),fileFolder=mp3SourceFolderHandles.get(file);
+        return mediaFolder && fileFolder ? mediaFolder===fileFolder : parent(media)===parent(file);
+    });
+    return matches.length===1?matches[0]:matches.find(file=>file.name===filename) || null;
 };
 
 const readSubtitleStudyNote = async (folder, filename, sidecar=null) => {
     if(!folder) return sidecar ? await sidecar.text() : null;
     try{return await (await (await folder.getFileHandle(filename)).getFile()).text();}
-    catch(error){if(error.name==='NotFoundError')return null;throw error;}
+    catch(error){
+        if(sidecar)return await sidecar.text();
+        if(error.name==='NotFoundError')return null;
+        throw error;
+    }
 };
 
 const saveSubtitleStudyNote = async (folder, filename, baseline, text) => {
@@ -10864,27 +10910,66 @@ const saveSubtitleStudyNote = async (folder, filename, baseline, text) => {
 
 const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDownload}) => {
     const storageKey='yuban-study-note:'+identity;
+    const editorRef=useRef(null), mounted=useRef(false);
     const [note,setNote]=useState(()=>{
         try{const value=JSON.parse(localStorage.getItem(storageKey));if(typeof value?.text==='string')return value;}catch(_){}
         return {text:'',baseline:null};
     });
-    const [loaded,setLoaded]=useState(false), [saving,setSaving]=useState(false), [status,setStatus]=useState('');
+    const [loadedSource,setLoadedSource]=useState(null), [saving,setSaving]=useState(false), [importing,setImporting]=useState(false);
+    const [mode,setMode]=useState('read'), [status,setStatus]=useState('');
+    const loaded=loadedSource?.folder===folder && loadedSource?.sidecar===sidecar && loadedSource?.filename===filename;
+    useEffect(()=>{mounted.current=true;return ()=>{mounted.current=false;};},[]);
     const store=useCallback(value=>{
         try{localStorage.setItem(storageKey,JSON.stringify(value));return true;}catch(_){return false;}
     },[storageKey]);
     useEffect(()=>{
         if(!open || loaded)return;
         let current=true;
+        const complete=()=>setLoadedSource({folder,filename,sidecar});
         readSubtitleStudyNote(folder,filename,sidecar).then(text=>{
             if(!current)return;
             setNote(previous=>text===null || previous.text!==(previous.baseline ?? '')?previous:{text,baseline:text});
-            setLoaded(true);
-        }).catch(()=>{if(current){setLoaded(true);setStatus('無法讀取資料夾筆記，可下載副本。');}});
+            complete();
+        }).catch(()=>{if(current){complete();setStatus('無法讀取資料夾筆記，可手動匯入。');}});
         return ()=>{current=false;};
     },[open,loaded,folder,filename,sidecar]);
     const download=()=>onDownload(new Blob([note.text],{type:'text/markdown;charset=utf-8'}),filename);
+    const changeText=(text,message)=>{
+        const next={...note,text};
+        setNote(next);
+        setStatus(store(next)?message:'草稿尚未保存，請儲存或下載。');
+    };
+    const importFile=async event=>{
+        const field=event.currentTarget,file=field.files?.[0];
+        field.value='';
+        if(!file)return;
+        setImporting(true);
+        try{
+            const text=(await file.text()).replace(/^\uFEFF/u,'');
+            if(!mounted.current)return;
+            if(note.text && note.text!==text && note.text!==(note.baseline ?? '') &&
+                !window.confirm('匯入會取代尚未存檔的筆記草稿。要繼續嗎？'))return;
+            changeText(text,`已匯入 ${file.name}，可接續編輯。`);
+            setMode('edit');
+        }catch(_){if(mounted.current)setStatus('無法讀取這份筆記檔。');}
+        finally{if(mounted.current)setImporting(false);}
+    };
+    const pasteFormatted=event=>{
+        if(event.currentTarget.readOnly)return;
+        const html=event.clipboardData?.getData('text/html');
+        if(!html)return;
+        let markdown;
+        try{markdown=studyNoteClipboardToMarkdown(html);}catch(_){return;}
+        if(!markdown)return;
+        const field=event.currentTarget,start=field.selectionStart,end=field.selectionEnd;
+        event.preventDefault();
+        changeText(note.text.slice(0,start)+markdown+note.text.slice(end),'已貼上保留格式的內容。');
+        field.ownerDocument.defaultView?.requestAnimationFrame(()=>{
+            if(editorRef.current===field)field.setSelectionRange(start+markdown.length,start+markdown.length);
+        });
+    };
     const save=async()=>{
-        if(saving || !loaded)return;
+        if(saving || importing || !loaded)return;
         const cached=store(note);
         setSaving(true);
         try{
@@ -10898,14 +10983,28 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         }catch(_){setStatus(cached?'資料夾寫入失敗，已保留本機草稿。':'儲存失敗，請下載副本。');}
         finally{setSaving(false);}
     };
-    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} movable>
-        <textarea aria-label="筆記內容" value={note.text} readOnly={!loaded || saving} rows={5} dir="auto"
-            onChange={event=>{const next={...note,text:event.target.value};setNote(next);setStatus(store(next)?'草稿已保留於此瀏覽器':'草稿尚未保存，請儲存或下載');}}
-            className="block w-full resize-y rounded border border-slate-300 px-2 py-1.5 text-base leading-relaxed" />
-        <div className="mt-2 flex flex-wrap items-center gap-2 text-xs">
-            <button type="button" onClick={save} disabled={!loaded || saving} className="rounded bg-blue-700 px-2 py-1 text-white disabled:opacity-50">儲存</button>
-            <button type="button" onClick={download} disabled={!loaded || saving} className="rounded border border-slate-300 px-2 py-1">下載副本</button>
-            <span role="status" className="text-slate-600">{status || (!loaded?'載入中…':'')}</span>
+    const editing=mode==='edit' || !note.text, busy=!loaded || saving || importing;
+    const preview=useMemo(()=>open && !editing ? renderStudyNoteMarkdown(note.text) : '',[open,editing,note.text]);
+    const modeStyle=active=>`rounded px-2 py-1 ${active?'bg-blue-100 text-blue-800':'hover:bg-slate-100'}`;
+    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} movable resizable>
+        <style>{STUDY_NOTE_MARKDOWN_STYLE}</style>
+        <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1 text-xs">
+            <div className="flex gap-1" aria-label="筆記模式">
+                <button type="button" className={modeStyle(!editing)} aria-pressed={!editing} disabled={!note.text} onClick={()=>setMode('read')}>閱讀</button>
+                <button type="button" className={modeStyle(editing)} aria-pressed={editing} onClick={()=>setMode('edit')}>編輯</button>
+            </div>
+            <label className="cursor-pointer rounded border border-slate-300 px-2 py-1 focus-within:ring-2 focus-within:ring-blue-500">
+                匯入筆記<input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" className="sr-only" disabled={busy} onChange={importFile} />
+            </label>
+        </div>
+        {editing ? <textarea ref={editorRef} aria-label="筆記內容" value={note.text} readOnly={busy} rows={5} dir="auto" onPaste={pasteFormatted}
+            onChange={event=>{setMode('edit');changeText(event.target.value,'草稿已保留於此瀏覽器。');}}
+            className="block w-full min-h-[4rem] flex-1 resize-none rounded border border-slate-300 px-2 py-1.5 text-base leading-relaxed" />
+            : <article dir="auto" aria-label="筆記閱讀" className="study-note-markdown min-h-[4rem] flex-1 overflow-auto pr-1" dangerouslySetInnerHTML={{__html:preview}} />}
+        <div className="mt-2 flex shrink-0 flex-wrap items-center gap-2 text-xs">
+            <button type="button" onClick={save} disabled={busy} className="rounded bg-blue-700 px-2 py-1 text-white disabled:opacity-50">儲存</button>
+            <button type="button" onClick={download} disabled={busy} className="rounded border border-slate-300 px-2 py-1">下載副本</button>
+            <span role="status" className="text-slate-600">{importing?'匯入中…':status || (!loaded?'載入中…':'')}</span>
         </div>
     </SubtitleFloatingPanel>;
 };
@@ -23525,9 +23624,8 @@ ${userQ}`;
         studyNotesFilename,studyNotesMedia?.size,studyNotesMedia?.lastModified]);
     const studyNotesFolder = studyNotesMedia && !studyNotesMedia.isRemotePCloud
         ? mp3SourceFolderHandles.get(studyNotesMedia) || openedFolderHandleRef.current : null;
-    const studyNotesFile = selectedFolderFilesRef.current[studyNotesFilename.toLowerCase()];
-    const parentOfStudyFile = file=>String(file?.webkitRelativePath || '').split('/').slice(0,-1).join('/');
-    const studyNotesSidecar = studyNotesFile && parentOfStudyFile(studyNotesMedia)===parentOfStudyFile(studyNotesFile) ? studyNotesFile : null;
+    const studyNotesSidecar = useMemo(()=>findSubtitleStudyNoteFile(studyNotesMedia,studyNotesFilename,selectedFolderSession?.files || []),
+        [studyNotesMedia,studyNotesFilename,selectedFolderSession?.files]);
     const currentKnowledgeTabAnchorName = useMemo(() => {
         return String(
             activeTrackKnowledgeTabName ||
@@ -24861,7 +24959,7 @@ ${userQ}`;
                                     </ol>
                                 </SubtitleFloatingPanel>}
                             <SubtitleStudyNotes key={studyNotesIdentity} open={showStudyNotes} onClose={closeStudyNotes}
-                                identity={studyNotesIdentity} filename={studyNotesFilename} folder={studyNotesFolder} sidecar={studyNotesSidecar} onDownload={saveBlobByBrowserDownload} />
+                                identity={studyNotesIdentity} filename={studyNotesSidecar?.name || studyNotesFilename} folder={studyNotesFolder} sidecar={studyNotesSidecar} onDownload={saveBlobByBrowserDownload} />
 
                             {/* SHADOWING PROGRESS BAR */}
                             {isWaitingShadow && (
