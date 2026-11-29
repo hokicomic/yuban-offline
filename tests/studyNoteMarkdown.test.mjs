@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import vm from 'node:vm';
-import {renderStudyNoteMarkdown,studyNoteClipboardToMarkdown} from '../studyNoteMarkdown.mjs';
+import {renderStudyNoteMarkdown,hasStudyNoteMarkdown,studyNoteClipboardToMarkdown} from '../studyNoteMarkdown.mjs';
 
 const standalone=readFileSync(new URL('../語伴20260713.1-codex.js',import.meta.url),'utf8');
 const start=standalone.indexOf('// BEGIN bundled study note Markdown');
@@ -36,7 +36,11 @@ for(const [name,render] of [['web',renderStudyNoteMarkdown], ['Canvas',embedded.
         assert.match(html,/<code class="language-js">const safe = &quot;&lt;img&gt;&quot;/u);
         assert.match(html,/href="https:\/\/example.com\/" target="_blank" rel="noopener noreferrer"/u);
         assert.match(html,/保留替代文字/u);
-        assert.doesNotMatch(html,/<iframe|<img|href="javascript:/u);
+        assert.match(html,/<img src="https:\/\/example.com\/pixel" alt="保留替代文字" loading="lazy" referrerpolicy="no-referrer"/u);
+        assert.doesNotMatch(html,/<iframe|href="javascript:/u);
+        const data='data:image/png;base64,AAAA';
+        assert.match(render('![]('+data+')'),/<img src="data:image\/png;base64,AAAA"/u);
+        assert.doesNotMatch(render('[link]('+data+') ![file](file:///private/picture.png) ![vector](data:image/svg+xml;base64,AAAA)'),/href=|<img/u);
     });
 }
 test('formatted browser clipboard input round-trips headings, tables and code blocks into Markdown',()=>{
@@ -56,4 +60,13 @@ test('formatted browser clipboard input round-trips headings, tables and code bl
     assert.match(rendered,/<li>洋服<\/li>/u);
     assert.match(rendered,/<hr>/u);
     assert.equal(studyNoteClipboardToMarkdown('<span>plain text</span>',dom),'');
+    const selected=studyNoteClipboardToMarkdown('<h2>見出し</h2><p><strong>粗體</strong></p><ul><li>العربية</li></ul><div class="Divider-aIXBUs" style="height: 1px"></div><table></table><table><tr><td>第1欄 | a</td><td>café</td></tr></table><img src="https://example.com/image.png?x=1&amp;y=2" alt="圖例"><img src="blob:https://example.com/image" alt="臨時圖">',dom);
+    const preview=renderStudyNoteMarkdown(selected);
+    assert.match(preview,/<h2>見出し<\/h2>[\s\S]*<strong>粗體<\/strong>[\s\S]*<li>العربية<\/li>[\s\S]*<hr>/u);
+    assert.match(preview,/<td>第1欄 \| a<\/td>\s*<td>café<\/td>/u);
+    assert.match(preview,/<img src="https:\/\/example.com\/image.png\?x=1&amp;y=2" alt="圖例"/u);
+    assert.doesNotMatch(preview,/blob:/u);
+    assert.match(preview,/臨時圖/u);
+    assert.equal(hasStudyNoteMarkdown('## 見出し\n\n- **café**'),true);
+    assert.equal(hasStudyNoteMarkdown('見出し\n\ncafé'),false);
 });

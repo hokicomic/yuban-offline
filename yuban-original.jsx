@@ -21,7 +21,7 @@ import {
 } from 'lucide-react';
 import {parseRubyDocument,loadJapaneseTokenizer,buildFuriganaReadings} from './furigana.js';
 import {FuriganaView} from './FuriganaView.jsx';
-import { renderStudyNoteMarkdown, studyNoteClipboardToMarkdown, STUDY_NOTE_MARKDOWN_STYLE } from './studyNoteMarkdown.mjs';
+import { renderStudyNoteMarkdown, hasStudyNoteMarkdown, studyNoteClipboardToMarkdown, studyNoteClipboardImage, STUDY_NOTE_MARKDOWN_STYLE } from './studyNoteMarkdown.mjs';
 import { createReviewDocument, openReviewSession, reviewHash, getReferenceDecisionCueKey, getReferenceDecisionChangeKey, getReferenceDecisionChoices, findReviewCue, getReviewPlaybackIndices, stepReviewIndex, tickReviewPlayback } from './subtitleReview.js';
 import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, getFsrsPreview, getFsrsStateLabel, getRetrievability, isDue, isFsrsScheduled, normalizeFsrsConfig } from './fsrsScheduler.js';
 
@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.342 · study-note-paste-format";
+const APP_VERSION = "v5.343 · study-note-rich-paste-and-resize";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10776,6 +10776,22 @@ const getSubtitlePanelResize = (frame, width, height) => {
     return {width:clamp(width,228,frame.width-16),height:clamp(height,168,frame.height-16)};
 };
 
+const getSubtitlePanelEdgeResize = (frame, rect, dx, dy, edge) => {
+    const west=edge.includes('w'), north=edge.includes('n');
+    const minX=frame.left+8, maxX=frame.left+frame.width-8;
+    const minY=frame.top+8, maxY=frame.top+frame.height-8;
+    const width=west ? Math.min(rect.width-dx,rect.right-minX)
+        : edge.includes('e') ? Math.min(rect.width+dx,maxX-rect.left) : rect.width;
+    const height=north ? Math.min(rect.height-dy,rect.bottom-minY)
+        : edge.includes('s') ? Math.min(rect.height+dy,maxY-rect.top) : rect.height;
+    const size=getSubtitlePanelResize(frame,width,height);
+    const position=getSubtitlePanelPosition(frame,size,null,{
+        x:west ? rect.right-size.width : rect.left,
+        y:north ? rect.bottom-size.height : rect.top
+    },false);
+    return {size,position};
+};
+
 const getSubtitlePanelViewport = win => {
     const viewport=win.visualViewport;
     return {left:viewport?.offsetLeft || 0,top:viewport?.offsetTop || 0,width:viewport?.width || win.innerWidth,height:viewport?.height || win.innerHeight};
@@ -10878,10 +10894,13 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
         if(event.target.closest('button'))return;
         startPanelGesture(event,(rect,dx,dy)=>{dragged.current={x:rect.left+dx,y:rect.top+dy};place();});
     };
-    const resizePanel = (rect,dx,dy) => {
-        dragged.current ||= {x:rect.left,y:rect.top};
-        preferredSize.current=getSubtitlePanelResize(getSubtitlePanelViewport(panel.current.ownerDocument.defaultView),rect.width+dx,rect.height+dy);
-        setSize(preferredSize.current);
+    const resizePanel = (rect,dx,dy,edge='se') => {
+        const frame=getSubtitlePanelViewport(panel.current.ownerDocument.defaultView);
+        const next=getSubtitlePanelEdgeResize(frame,rect,dx,dy,edge);
+        dragged.current=next.position;
+        preferredSize.current=next.size;
+        setSize(next.size);
+        setPosition(next.position);
     };
     if(!open)return null;
     return <section ref={panel} id={id} tabIndex={-1} role="dialog" aria-label={title} data-subtitle-floating-panel
@@ -10906,6 +10925,14 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
                     event.preventDefault();resizePanel(panel.current.getBoundingClientRect(),...delta);rememberLayout();
                 }}><Maximize2 size={14} aria-hidden="true" /></button>
         </div>}
+        {resizable && [
+            ['n','left-3 right-3 top-0 h-2'], ['s','left-3 right-3 bottom-0 h-2'],
+            ['w','top-3 bottom-3 left-0 w-2'], ['e','top-3 bottom-3 right-0 w-2'],
+            ['nw','left-0 top-0 size-3'], ['ne','right-0 top-0 size-3'],
+            ['sw','left-0 bottom-0 size-3'], ['se','right-0 bottom-0 size-3']
+        ].map(([edge,geometry])=><div key={edge} aria-hidden="true" data-note-resize-edge={edge}
+            className={`absolute z-20 touch-none select-none ${geometry}`} style={{cursor:`${edge}-resize`}}
+            onPointerDown={event=>startPanelGesture(event,(rect,dx,dy)=>resizePanel(rect,dx,dy,edge))} />)}
     </section>;
 };
 
@@ -11027,20 +11054,32 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         finally{if(mounted.current)setImporting(false);}
     };
     const pasteFormatted=event=>{
-        if(event.currentTarget.readOnly)return;
-        const html=event.clipboardData?.getData('text/html');
-        const plain=event.clipboardData?.getData('text/plain');
-        if(!html && !plain)return;
+        const field=event.currentTarget,clipboard=event.clipboardData;
+        if(field.readOnly || !clipboard)return;
+        const html=clipboard.getData('text/html');
+        const plain=clipboard.getData('text/plain');
+        const explicitMarkdown=clipboard.getData('text/markdown');
+        const image=[...clipboard.files].find(file=>/^image\/(?:png|jpeg|gif|webp)$/iu.test(file.type));
+        const {selectionStart:start,selectionEnd:end,value:previousText}=field;
+        const insert=(value,message)=>{
+            if(editorRef.current!==field || field.value!==previousText)return;
+            changeText(previousText.slice(0,start)+value+previousText.slice(end),message);
+            field.ownerDocument.defaultView?.requestAnimationFrame(()=>{
+                if(editorRef.current===field)field.setSelectionRange(start+value.length,start+value.length);
+            });
+        };
         let markdown;
-        try{if(html)markdown=studyNoteClipboardToMarkdown(html);}catch(_){}
-        const value=markdown || plain;
-        if(!value)return;
-        const field=event.currentTarget,start=field.selectionStart,end=field.selectionEnd;
-        event.preventDefault();
-        changeText(note.text.slice(0,start)+value+note.text.slice(end),markdown?'已貼上保留格式的內容。':'已貼上剪貼簿文字。可用來源回答的「複製」按鈕取得 Markdown。');
-        field.ownerDocument.defaultView?.requestAnimationFrame(()=>{
-            if(editorRef.current===field)field.setSelectionRange(start+value.length,start+value.length);
-        });
+        try{if(html && !explicitMarkdown)markdown=studyNoteClipboardToMarkdown(html);}catch(_){}
+        const formatted=explicitMarkdown || (plain && hasStudyNoteMarkdown(plain) && !hasStudyNoteMarkdown(markdown || '') ? plain : markdown);
+        if(image && !formatted && !plain){
+            event.preventDefault();
+            studyNoteClipboardImage(image).then(value=>{
+                if(value)insert(value,'已貼上圖片。');
+            }).catch(()=>setStatus('無法讀取剪貼簿圖片。'));
+        }else if(formatted || plain){
+            event.preventDefault();
+            insert(formatted || plain,formatted?'已貼上保留格式的內容。':'已貼上純文字。要保留格式，請在原頁選取內容後使用一般貼上。');
+        }
     };
     const save=async()=>{
         if(saving || importing || !loaded)return;

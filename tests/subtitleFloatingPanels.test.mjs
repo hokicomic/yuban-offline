@@ -9,7 +9,7 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
     const folders=new WeakMap();
     const api=vm.runInNewContext(slice('const getSubtitlePanelPosition =','const SubtitleFloatingPanel =')+
         slice('const findSubtitleStudyNoteFile =','const SubtitleStudyNotes =')+
-        '\n({getSubtitlePanelPosition,getSubtitlePanelResize,getStoredSubtitlePanelLayout,getStudyNoteReadingPosition,restoreStudyNoteReadingPosition,findSubtitleStudyNoteFile,readSubtitleStudyNote,saveSubtitleStudyNote})',
+        '\n({getSubtitlePanelPosition,getSubtitlePanelResize,getSubtitlePanelEdgeResize,getStoredSubtitlePanelLayout,getStudyNoteReadingPosition,restoreStudyNoteReadingPosition,findSubtitleStudyNoteFile,readSubtitleStudyNote,saveSubtitleStudyNote})',
         {mp3SourceFolderHandles:folders,reviewHash:text=>text});
     test('subtitle popovers fit near the trigger and dragged notes remain visible on a narrow screen: '+filename,()=>{
         const view={left:0,top:0,width:390,height:620};
@@ -44,6 +44,25 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
         assert.deepEqual(stored,{position:{x:740,y:240},size:{width:530,height:415}});
         const broken=api.getStoredSubtitlePanelLayout({position:{x:'10',y:5},size:{width:90,height:-10}});
         assert.equal(broken.position,null);assert.equal(broken.size,null);
+    });
+    test('each panel edge holds the opposite edge in place and stays within the viewport: '+filename,()=>{
+        const frame={left:10,top:20,width:800,height:600};
+        const rect={left:100,top:120,width:320,height:220,right:420,bottom:340};
+        const resize=(edge,dx,dy)=>api.getSubtitlePanelEdgeResize(frame,rect,dx,dy,edge);
+        for(const edge of ['n','s','e','w','nw','ne','sw','se']){
+            const {size,position}=resize(edge,edge.includes('w')?-40:40,edge.includes('n')?-30:30);
+            assert.equal(position.x,edge.includes('w')?60:100);
+            assert.equal(position.y,edge.includes('n')?90:120);
+            assert.equal(size.width,/[ew]/u.test(edge)?360:320);
+            assert.equal(size.height,/[ns]/u.test(edge)?250:220);
+        }
+        const clamped=resize('nw',-1000,-1000);
+        assert.equal(clamped.position.x,18);
+        assert.equal(clamped.position.y,28);
+        assert.equal(clamped.position.x+clamped.size.width,rect.right);
+        assert.equal(clamped.position.y+clamped.size.height,rect.bottom);
+        assert.equal(resize('e',1000,0).size.width,702);
+        assert.equal(resize('n',0,1000).size.height,168);
     });
     test('note bookmarks follow the same multilingual paragraph through edits and reflow: '+filename,()=>{
         const reader={scrollTop:150,clientTop:0,getBoundingClientRect:()=>({top:100})};

@@ -5,13 +5,26 @@ import { gfm } from 'turndown-plugin-gfm';
 
 const markdown = new MarkdownIt({ html: false, breaks: true, linkify: true });
 markdown.linkify.set({ fuzzyLink: false, fuzzyEmail: false });
-markdown.validateLink = href => /^(?:https?:\/\/|mailto:)/iu.test(href);
+const isWebLink = href => /^(?:https?:\/\/|mailto:)/iu.test(href);
+const isImageMime = type => /^image\/(?:png|jpeg|gif|webp)$/iu.test(type);
+const isImageSource = src => /^https?:\/\//iu.test(src) ||
+    /^data:image\/(?:png|jpeg|gif|webp);base64,[a-z0-9+/]+=*$/iu.test(src);
+markdown.validateLink = href => isWebLink(href) || isImageSource(href);
 markdown.renderer.rules.link_open = (tokens, index, options, env, renderer) => {
-    tokens[index].attrSet('target', '_blank');
-    tokens[index].attrSet('rel', 'noopener noreferrer');
+    const token = tokens[index];
+    if (!isWebLink(token.attrGet('href') || '')) return '<a>';
+    token.attrSet('target', '_blank');
+    token.attrSet('rel', 'noopener noreferrer');
     return renderer.renderToken(tokens, index, options);
 };
-markdown.renderer.rules.image = (tokens, index) => markdown.utils.escapeHtml(tokens[index].content);
+const renderImage = markdown.renderer.rules.image;
+markdown.renderer.rules.image = (tokens, index, options, env, renderer) => {
+    const token = tokens[index];
+    if (!isImageSource(token.attrGet('src') || '')) return markdown.utils.escapeHtml(token.content);
+    token.attrSet('loading', 'lazy');
+    token.attrSet('referrerpolicy', 'no-referrer');
+    return renderImage(tokens, index, options, env, renderer);
+};
 markdown.renderer.rules.table_open = () => '<div class="study-note-table"><table>\n';
 markdown.renderer.rules.table_close = () => '</table></div>\n';
 markdown.core.ruler.after('inline', 'study_note_task_lists', ({ tokens, Token }) => {
@@ -33,6 +46,22 @@ markdown.renderer.rules.study_note_task_checkbox = (tokens, index) => tokens[ind
     : '<span role="checkbox" aria-label="待完成" aria-checked="false">☐</span> ';
 
 export const renderStudyNoteMarkdown = source => markdown.render(source);
+export const hasStudyNoteMarkdown = source => /<(?:h[1-6]|strong|em|ul|ol|hr|table|img|blockquote|pre|code)\b/u
+    .test(renderStudyNoteMarkdown(source));
+
+const imageMarkdown = (src, alt, escape) => isImageSource(src)
+    ? `![${escape(alt)}](<${src.replace(/[<>\s|]/gu, character => encodeURIComponent(character))}>)`
+    : escape(alt);
+export const studyNoteClipboardImage = async file => {
+    if (!isImageMime(file.type)) return '';
+    const src = await new Promise((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => resolve(String(reader.result));
+        reader.onerror = () => reject(reader.error);
+        reader.readAsDataURL(file);
+    });
+    return imageMarkdown(src, '', value => value);
+};
 
 let clipboardConverter;
 export const studyNoteClipboardToMarkdown = (source, document = globalThis.document) => {
@@ -40,6 +69,12 @@ export const studyNoteClipboardToMarkdown = (source, document = globalThis.docum
     const template = document.createElement('template');
     template.innerHTML = source;
     const content = template.content || template;
+    for (const element of content.querySelectorAll('[role="separator"],div[class],span[class]')) {
+        if (element.tagName === 'HR' || element.textContent.trim() || element.querySelector('img,input,table')) continue;
+        const divider = element.getAttribute('role') === 'separator' ||
+            /(?:^|\s)(?:divider|separator)(?:[-_][\w-]+)?(?=\s|$)/iu.test(element.getAttribute('class') || '');
+        if (divider) element.parentNode.replaceChild(document.createElement('hr'), element);
+    }
     // Chrome can copy bold and headings as styled spans or generic blocks.
     for (const element of content.querySelectorAll('[style],[role="heading"]')) {
         if (!/^(?:SPAN|P|DIV)$/u.test(element.tagName) || element.closest('pre,code')) continue;
@@ -62,14 +97,39 @@ export const studyNoteClipboardToMarkdown = (source, document = globalThis.docum
             }
         }
     }
-    if (!content.querySelector('h1,h2,h3,h4,h5,h6,ol,ul,pre,code,blockquote,table,strong,b,em,i,a,s,del,hr')) return '';
+    if (!content.querySelector('h1,h2,h3,h4,h5,h6,ol,ul,pre,code,blockquote,table,strong,b,em,i,a,s,del,hr,img')) return '';
+    for (const table of content.querySelectorAll('table')) {
+        const row = table.rows[0];
+        if (!row?.cells.length) {
+            table.remove();
+            continue;
+        }
+        // A Chrome selection may contain table body rows only.
+        if (![...row.cells].every(cell => cell.tagName === 'TH') && row.parentElement.tagName !== 'THEAD') {
+            const head = document.createElement('thead');
+            const header = head.appendChild(document.createElement('tr'));
+            for (const cell of row.cells) header.appendChild(document.createElement('th'));
+            table.insertBefore(head, table.firstChild);
+        }
+    }
     if (!clipboardConverter) {
-        clipboardConverter = new TurndownService({ headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-' });
+        const tableCell = (cell, node) => (node === node.parentElement.firstElementChild ? '| ' : ' ') +
+            cell.trim().replace(/\\?\|/gu, '\\|').replace(/\s*\n\s*/gu, ' ') + ' |';
+        clipboardConverter = new TurndownService({
+            headingStyle: 'atx', codeBlockStyle: 'fenced', bulletListMarker: '-',
+            blankReplacement: (_content, node) => /^(?:TH|TD)$/u.test(node.nodeName) ? tableCell('', node)
+                : node.isBlock ? '\n\n' : ''
+        });
         clipboardConverter.use(gfm);
         clipboardConverter.remove(['script', 'style', 'template', 'iframe', 'object', 'svg', 'noscript']);
-        clipboardConverter.addRule('imageDescription', {
+        clipboardConverter.addRule('studyNoteImage', {
             filter: 'img',
-            replacement: (_content, node) => clipboardConverter.escape(node.getAttribute('alt') || '')
+            replacement: (_content, node) => imageMarkdown(node.getAttribute('src') || '',
+                (node.getAttribute('alt') || '').replace(/\s+/gu, ' '), value => clipboardConverter.escape(value))
+        });
+        clipboardConverter.addRule('studyNoteTableCell', {
+            filter: ['th', 'td'],
+            replacement: tableCell
         });
     }
     return clipboardConverter.turndown(content);
@@ -92,6 +152,7 @@ export const STUDY_NOTE_MARKDOWN_STYLE = `
 .study-note-markdown pre { direction:ltr; text-align:left; white-space:pre; overflow-x:auto; border-radius:.42em; background:#eef1f6; padding:.65em }
 .study-note-markdown pre code { background:none; padding:0 }
 .study-note-markdown a { color:#1d4ed8; text-decoration:underline }
+.study-note-markdown img { max-width:100%; height:auto; vertical-align:middle }
 .study-note-markdown .study-note-table { overflow-x:auto }
 .study-note-markdown table { border-collapse:collapse; min-width:max-content; width:100% }
 .study-note-markdown :is(th,td) { border:1px solid #d1dbe8; padding:.32em .55em }
