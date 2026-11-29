@@ -182,6 +182,18 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
    assert.equal(result.reviewDifferences.length>0,i!==2,'pronunciation alone must not confirm spelling changes');
   }
  });
+ test('unanchored image labels do not steal a spoken cue from the preceding paragraph: '+file,async()=>{
+  const ref='関東地方では「｜柏餅《かしわもち》」、関西地方では「ちまき」を食べることが多いです。\n\n｜柏餅《かしわもち》は伝統のお菓子です。\n\n｜柏餅《かしわもち》\n\nちまき';
+  const raw='関東地方ではかしわもち関西地方ではちまきを食べることが多いですかしわもちは';
+  const {document,index,cue}=await setup(ref,raw);
+  const labels={text:'かしわもちちまき'};
+  const profile=await api.prepareSubtitleReadingProfile(index,document,[labels,cue],tokenizer);
+  const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+  assert.notEqual(resolver.resolveWithNeighbours(labels,null,cue).aligned,true);
+  const result=resolver.resolveWithNeighbours(cue,labels,null);
+  assert.equal(result.aligned,true);
+  assert.equal(result.ranges[0].sourceLine,1);
+ });
  test('homophones locate for review but negation, dates and repeated locations stay protected: '+file,async()=>{
   const ref='おばあさんは川へ｜洗濯《せんたく》に行きました。';
   const raw='おばあさんは川へ選択に行きました';

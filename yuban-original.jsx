@@ -28,7 +28,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.332 · multi-reading-reference-alignment";
+const APP_VERSION = "v5.333 · spoken-reference-boundaries";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7715,9 +7715,12 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         const reference=cleanSubtitleMarkdown(getSubtitleReferenceSentenceText(selected.ranges,lineTexts));
         if(profile) {
             const differences=getSubtitleSpanDifferences(raw,reference);
-            // Exact pronunciation across a complete span can establish location
-            // even when several spellings differ. Edits still require review.
-            if(!differences || (differences.agreement<0.65 && !selected.completeSpan))return {reason:'insufficient_reading_context'};
+            // Exact pronunciation with weak written agreement needs a real
+            // sentence ending or an adjacent anchor. Bare reference lines can
+            // be labels for illustrations that the audio reads elsewhere.
+            const completeSpeech=selected.completeSpan && (after.length || before.length ||
+                /\p{Sentence_Terminal}[\s\p{Pe}\p{Pf}"']*$/u.test(reference));
+            if(!differences || (differences.agreement<0.65 && !completeSpeech))return {reason:'insufficient_reading_context'};
             const reviewDifferences=differences.edits.map(edit=>({side:'difference',text:`${edit.from || '缺字'} → ${edit.to || '刪除'}`,signature:JSON.stringify(['reading-context',selected.ranges,edit]),edit}));
             return {text:raw,aligned:true,trusted:!reviewDifferences.length,changed:false,edits:[],ranges:selected.ranges,referenceText:reference,
                 alignmentMethod:'reading_context',reviewDifferences,boundaryOmissions:[]};
