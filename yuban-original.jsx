@@ -28,7 +28,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.334 · spoken-reference-boundaries";
+const APP_VERSION = "v5.335 · compact-reference-captions";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7248,6 +7248,15 @@ const getSubtitleReferenceStatus = ({loading,error,hasText,active,hasCue,enabled
     return {text:projection.changed?'已對到文本・已校正':projection.originalReviewCount?'已對到文本・依原字幕':'已對到文本・無需校正',tone:'text-emerald-700'};
 };
 
+const compactSubtitleReferenceLines = text => text.replace(/[^\S\r\n]*\r?\n(?:[^\S\r\n]*\r?\n)*[^\S\r\n]*/gu,(gap,at)=>{
+    const left=text.slice(0,at),right=text.slice(at+gap.length);
+    if(!left || !right)return '';
+    // A single source wrap inside unspaced text is not a word separator.
+    const unspaced=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+    const leftChar=Array.from(left).at(-1),rightChar=String.fromCodePoint(right.codePointAt(0));
+    return gap.indexOf('\n')===gap.lastIndexOf('\n') && unspaced.test(leftChar) && unspaced.test(rightChar) ? '' : ' ';
+});
+
 const getSubtitleReferenceSentenceText = (ranges, lineTexts) => {
     if(!ranges?.length)return "";
     // Use only mapped words, including punctuation inside the matched span.
@@ -7265,7 +7274,7 @@ const getSubtitleReferenceSentenceText = (ranges, lineTexts) => {
     // Cue boundaries come from the recording, not the book's sentence breaks.
     // Keep punctuation on the mapped fragment, even if a parenthesis spans
     // several cues; never extend the fragment to fetch its missing words.
-    return opening+sourceParts.join('\n')+closing;
+    return compactSubtitleReferenceLines(opening+sourceParts.join('\n')+closing);
 
 };
 // Build practice units from complete book sentences, while keeping the original
@@ -7727,7 +7736,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         }
         // Only exact normalized content can authorize display cleanup; never
         // borrow a word outside the matched span or convert a translation.
-        const text=normalizeSubtitleUnicode(reference).key===query?reference:cleanSubtitleMarkdown(selected.text);
+        const text=normalizeSubtitleUnicode(reference).key===query?reference:compactSubtitleReferenceLines(cleanSubtitleMarkdown(selected.text));
         return {text,changed:text!==raw,edits:buildSubtitleReferenceDisplayEdits(raw,text),ranges:selected.ranges,
             aligned:true,trusted:true,reviewDifferences:[],boundaryOmissions:[],alignmentMethod:'unicode_exact',referenceText:text};
     };
@@ -21371,7 +21380,9 @@ ${userQ}`;
         const sameDocument = progress.documentText === embeddedKnowledgeText;
         return subtitleReferenceResolver.resolveWithNeighbours(subtitles[currentIndex], subtitles[currentIndex - 1], subtitles[currentIndex + 1], {
             sourceLine: sameDocument ? progress.maxSourceLine : -1,
-            sequential: sameDocument && progress.anchorState === 'anchored' && currentIndex >= progress.subtitleIndex && currentIndex - progress.subtitleIndex <= 2
+            // The current cue can span several lines. Its own ending is not
+            // a forward-search boundary when the view re-renders that cue.
+            sequential: sameDocument && progress.anchorState === 'anchored' && currentIndex > progress.subtitleIndex && currentIndex - progress.subtitleIndex <= 2
         });
     }, [referenceSubtitleActive, subtitleReferenceResolver, subtitles, currentIndex, embeddedKnowledgeText,
         embeddedKnowledgePlaybackProgressRef.current.maxSourceLine, embeddedKnowledgePlaybackProgressRef.current.anchorState, embeddedKnowledgePlaybackProgressRef.current.subtitleIndex]);

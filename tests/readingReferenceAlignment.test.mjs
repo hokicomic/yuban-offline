@@ -16,7 +16,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const marker=source.split('\n').find(line=>line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
  const sentence=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='));
  const helpers=source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
- const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
+ const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
  const timelineCode=source.slice(source.indexOf('    const referenceTimedSubtitles = useMemo'),source.indexOf('    const previousPracticeSubtitlesRef'));
  const practiceTimeline=(cues,index,smart=cues,enabled=true)=>vm.runInNewContext(timelineCode+'\nsubtitles',{
   useMemo:fn=>fn(),rawSubtitles:cues,practiceReferenceIndex:index,subtitleSegments:smart,useReferenceSentences:enabled,
@@ -42,7 +42,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const provisional=api.applySubtitleReferencePreference(result);
   assert.match(provisional.text,/洗濯/);assert.equal(provisional.trusted,false);assert.ok(provisional.reviewDifferences.length);
   const accepted=api.applySubtitleReferencePreference(result,new Set(result.reviewDifferences.map(item=>item.signature)));
-  assert.equal(accepted.referenceTextApplied,true);assert.match(accepted.text,/いました。\nある日/);
+  assert.equal(accepted.referenceTextApplied,true);assert.match(accepted.text,/いました。 ある日/);
   const timed=practiceTimeline([cue],index);
   assert.equal(timed.length,1);assert.equal(timed[0],cue);
   assert.equal(timed[0].start,2);assert.equal(timed[0].end,45);
@@ -97,7 +97,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   assert.deepEqual(played,[[1.9,6.7],[7.15,9]]);
   const result=resolver.resolveWithNeighbours(first,null,next);
   assert.equal(result.aligned,true,JSON.stringify(result));
-  assert.equal(api.applySubtitleReferencePreference(result).text,'雨ですか？飴ですか？\n\n箸を　ください。');
+  assert.equal(api.applySubtitleReferencePreference(result).text,'雨ですか？飴ですか？ 箸を　ください。');
   assert.equal(result.reviewDifferences.length,2);
   assert.match(api.applySubtitleReferencePreference(result,null,new Set(result.reviewDifferences.map(item=>item.signature))).text,/雨ですか、雨ですか。橋をください/u);
  });
@@ -124,7 +124,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const document=ruby.parseRubyDocument('[原文]\n'+ref),index=api.buildKnowledgeOriginalSearchIndex(document.text);
   const timed=practiceTimeline(cues,index);
   assert.deepEqual(timed,cues);
-  const expected=['雨ですか？飴ですか？','箸を　ください。','橋ですか？\n\nいいえ、箸です。箸を　ください。'];
+  const expected=['雨ですか？飴ですか？','箸を　ください。','橋ですか？ いいえ、箸です。箸を　ください。'];
   for(const [i,text] of expected.entries()){
    // The browser computes a profile for the current cue and its neighbors.
    const profile=await api.prepareSubtitleReadingProfile(index,document,timed.slice(Math.max(0,i-1),i+2),tokenizer);
@@ -178,8 +178,32 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
    assert.equal(result.ranges[0].sourceLine,[1,7,13,15,19][i]);
    sourceLine=result.ranges.at(-1).sourceLine;
    assert.equal(result.raw,raw);
-   assert.equal(api.applySubtitleReferencePreference(result).text,ruby.parseRubyDocument(ref).text);
+   assert.equal(api.applySubtitleReferencePreference(result).text,ruby.parseRubyDocument(ref).text.replace(/\n+/gu,' '));
    assert.equal(result.reviewDifferences.length>0,i!==2,'pronunciation alone must not confirm spelling changes');
+  }
+ });
+ test('a cue stays aligned after its final source line becomes the document cursor: '+file,()=>{
+  const ref='日本語の　あいさつと　教室の　ことば\n\n朝、起きました。\n\n「おはよう」\n\n朝ごはんを　食べます。\n\n「いただきます」';
+  const index=api.buildKnowledgeOriginalSearchIndex(ref,{allowWholeDocumentFallback:true});
+  const resolver=api.createSubtitleReferenceResolver(index);
+  const cue={text:'おはよう朝ごはんを食べます。',start:7.37,end:12.56};
+  assert.equal(resolver.resolve(cue,{sourceLine:6,sequential:true}).aligned,undefined,'a forward-only window excludes the start');
+  const start=source.indexOf('    const currentSubtitleProjection = useMemo');
+  const end=source.indexOf('    const currentSubtitlePresentation',start);
+  const result=vm.runInNewContext(source.slice(start,end)+'\ncurrentSubtitleProjection',{
+   useMemo:fn=>fn(),referenceSubtitleActive:true,subtitleReferenceResolver:resolver,currentIndex:1,
+   subtitles:[{text:'日本語の挨拶と教室の言葉朝起きました。'},cue,{text:'いただきます。'}],
+   embeddedKnowledgeText:ref,embeddedKnowledgePlaybackProgressRef:{current:{documentText:ref,maxSourceLine:6,anchorState:'anchored',subtitleIndex:1}}
+  });
+  assert.equal(result.aligned,true);
+  assert.deepEqual(Array.from(result.ranges,r=>r.sourceLine),[4,6]);
+  assert.equal(api.applySubtitleReferencePreference(result).text,'「おはよう」 朝ごはんを　食べます。');
+  assert.deepEqual([cue.start,cue.end],[7.37,12.56]);
+ });
+ test('subtitle wraps preserve word separators across scripts without forced breaks: '+file,()=>{
+  for(const [from,to] of [['教室の　こと\nば\n\n朝、起きました。','教室の　ことば 朝、起きました。'],
+   ['Latin with\nspaces.','Latin with spaces.'],['مرحبا\nبالعالم','مرحبا بالعالم'],['école\n日本語','école 日本語'],['𠮷\n川','𠮷川']]){
+   assert.equal(api.compactSubtitleReferenceLines(from),to);
   }
  });
  test('unanchored image labels do not steal a spoken cue from the preceding paragraph: '+file,async()=>{

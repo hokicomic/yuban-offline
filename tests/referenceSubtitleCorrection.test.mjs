@@ -154,7 +154,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(result.aligned,true,JSON.stringify(result));
             const display=api.applySubtitleReferencePreference(result);
             assert.match(display.text,new RegExp('@'+handle));
-            assert.equal(display.text,heading+'\n\n'+sentence,'mapped words retain original punctuation and line breaks');
+            assert.equal(display.text,heading+' '+sentence,'mapped words retain punctuation and flow without hard line breaks');
             for(const time of ['7.45 p.m.','7:45 PM','7.45 p . m .'])
                 assert.equal(resolver(ref).resolve({text:raw.replace('7.45 p.m.',time)}).trusted,true,time);
             const wrong=raw.replace(spoken,'at completely different account');
@@ -519,7 +519,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(projection.aligned,true,form);
             assert.equal(projection.changed,false,form);
             assert.equal(projection.reviewDifferences?.length || 0,0,form);
-            assert.equal(api.applySubtitleReferencePreference(projection).text,ref.replace('hellbent',form),form+' retains caption compound spelling while adopting reference punctuation');
+            assert.equal(api.applySubtitleReferencePreference(projection).text,ref.replace('hellbent',form).replace('\n',' '),form+' retains caption compound spelling while adopting reference punctuation');
             assert.equal(api.buildSubtitlePracticeDualTokens(cue.text,'en-US',[],projection).some(token=>token.corrected),false,form);
         }
         const reverse=resolver(raw).resolve({text:raw.replace('hell-bent','hellbent')});
