@@ -917,7 +917,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.351 · reference-capitalization";
+const APP_VERSION = "v5.352 · verified-reference-sentence-merges";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8199,16 +8199,31 @@ const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) =>
     if (!cues?.length || !index?.entries?.length) return cues;
     const grouped = groupWordStrategySubtitles(cues,index);
     const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,index);
-    return preserveWholeCueSubtitleMerges(referenceSegments,baseSegments);
+    return preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index);
 };
 
 // Keep an existing merge only when it uses whole original cues, with the
-// same text and endpoints. Estimated splits and explicit reference matches
-// (including their original cue associations) take no part in this fallback.
-const preserveWholeCueSubtitleMerges = (cues, baseSegments) => {
+// same text and endpoints, and the reference confirms one full sentence.
+// Punctuation missing from the LRC must not erase known cue boundaries.
+const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
     if (cues === baseSegments || !baseSegments?.length) return cues;
     const byStart = new Map(baseSegments.map(segment => [segment.start, segment]));
     const compact = text => text.replace(/\s+/gu, '');
+    let resolver, lines;
+    const isReferenceSentence = (segment, previous, next) => {
+        resolver ||= createSubtitleReferenceResolver(index);
+        const {aligned, ranges, referenceText} = resolver.resolveWithNeighbours(segment,previous,next);
+        if (!aligned || !ranges?.length || !referenceText) return false;
+        // A paragraph break can also separate an unpunctuated heading from
+        // the first spoken sentence. Normalized alignment alone loses it.
+        if (ranges.some((range,i)=>i && range.sourceLine>ranges[i-1].sourceLine+1)) return false;
+        const sentences = getUnicodeReferenceSentences(referenceText.trim());
+        if (sentences.length!==1 || !/\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(sentences[0].text)) return false;
+        lines ||= new Map(index.entries.map(entry=>[entry.sourceLine,entry.raw]));
+        const first = ranges[0];
+        return getUnicodeReferenceSentences(lines.get(first.sourceLine) || '').some(({index,text})=>
+            index + text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length === first.start);
+    };
     const result = [];
     let changed = false;
     for (let i=0;i<cues.length;i++) {
@@ -8224,7 +8239,8 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments) => {
             last++;
         }
         const sourceCues = last>i && cues[last].end===segment.end ? cues.slice(i,last+1) : [];
-        if (sourceCues.length && sourceCues.map(cue=>compact(cue.text)).join('')===compact(segment.text)) {
+        if (sourceCues.length && sourceCues.map(cue=>compact(cue.text)).join('')===compact(segment.text) &&
+            isReferenceSentence(segment,cues[i-1],cues[last+1])) {
             result.push({...first,end:segment.end,text:segment.text,sourceCues});
             i=last;
             changed=true;
@@ -26010,7 +26026,7 @@ ${userQ}`;
                                             <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
                                                 <input type="checkbox" checked={referenceSubtitleCorrectionEnabled} onChange={event=>setReferenceSubtitleCorrectionEnabled(event.target.checked)} />參照校正字幕
                                             </label>
-                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="依原文合併相鄰字幕，保留沿用字幕檔完整時間的合併。">
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="只有能對應同一句原文的相鄰字幕才合併，並沿用字幕檔的原始時間。">
                                                 <input type="checkbox" checked={useReferenceSentences} onChange={event=>setUseReferenceSentences(event.target.checked)} />原文完整句
                                             </label>
                                             <span role="status" aria-label="本句文本對照狀態" aria-live="polite" title={subtitleReferenceStatus.text}

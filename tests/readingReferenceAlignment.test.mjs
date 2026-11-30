@@ -186,13 +186,37 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   for(const invalid of [{...smart[0],end:184},{...smart[0],text:merged.replace('without wearing','')}])
    assert.equal(practiceTimeline(cues,index,[invalid,smart[1]])[0],cues[0]);
  });
- test('existing whole-cue merges do not require space-separated or Latin text: '+file,()=>{
-  for(const [first,last] of [['ข้อความภาษาไทย','ต่อเนื่อง'],['هذا نص','عربي متصل'],['これは','ひとつです。'],['Cafe\u0301 et','une suite.']]){
+ test('separately timed sentences stay separate across writing systems even if joined by smart mode: '+file,()=>{
+  for(const [first,last,stop] of [
+   ['ข้อความภาษาไทย','ข้อความต่อมา','!'],
+   ['هل هذا اختبار','هذا نص عربي متصل','؟'],
+   ['今と昔','今は洋服を着ます','。'],
+   ['Cafe\u0301 ferme bientôt','Nous partons tôt','.']
+  ]){
    const cues=[{start:2,end:4,text:first},{start:4,end:5,text:last}];
-   const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n別の参考資料です。');
+   const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+first+stop+' '+last+stop);
    const segments=[{start:2,end:5,text:first+' '+last}];
-   assert.equal(practiceTimeline(cues,index,segments)[0].end,5);
-   assert.equal(practiceTimeline(cues,index,[{...segments[0],start:2.5}])[0],cues[0]);
+   assert.deepEqual(practiceTimeline(cues,index,segments),cues);
+  }
+ });
+ test('Yomujp heading and independently timed sentences survive an overlong smart merge: '+file,()=>{
+  const reference=[
+   '今と　昔','今は　洋服を　着ます。','昔は　着物を　着ました。','今は くつを はきます。',
+   '昔は わらじを はきました。','今は　マンションに　住みます。','昔は　長屋に　住みました。',
+   '今は　タクシーに　乗ります。','昔は　かごに　乗りました。'
+  ].join('\n\n');
+  const texts=['今と昔','今は洋服を着ます','昔は着物を着ました','今は靴を吐きます','昔は割地を吐きました',
+   '今はマンションに住みます昔は長屋に住みました','今はタクシーに乗ります。','昔はカゴに乗りました。'];
+  const times=[0,2.64,5.18,8.9,11.35,22.36,29,31.33,35.03];
+  const cues=texts.map((text,i)=>({text,start:times[i],end:times[i+1]}));
+  const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference);
+  for (const mode of ['covered','cue-merged']){
+   const smart=api.generateSmartSubtitles(cues,.2,3,3,'ja',mode);
+   assert.ok(smart.length<cues.length);
+   const timed=practiceTimeline(cues,index,smart);
+   assert.deepEqual(timed,cues);
+   assert.deepEqual(practiceTimeline(cues,index,smart,true,false),cues);
+   assert.equal(timed[5],cues[5],'two sentences in one original cue share its original playback range');
   }
  });
  test('the three original short dialogue cues find their own reference ranges and keep their timestamps: '+file,async()=>{
