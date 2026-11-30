@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.350 · reference-omission-punctuation";
+const APP_VERSION = "v5.351 · reference-capitalization";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7087,6 +7087,12 @@ const locateSubtitleReferenceFollowing = (words,tokens,lineTexts,lineStarts,line
         reviewDifferences,boundaryOmissions:[],alignmentMethod:'adjacent_cue'};
 };
 
+const buildSubtitleReferenceCaseEdit = (raw, word, reference) => {
+    const from = raw.slice(word.start,word.end), text = reference.text;
+    if (from === text || from.toLowerCase() !== text.toLowerCase()) return null;
+    return {start:word.start,end:word.end,from,to:text,text,kind:'case'};
+};
+
 const buildSubtitleReferenceOmission = (raw, previous, next, referencePrevious, missing, referenceNext, lineTexts) => {
     let at = next.start, text = missing.text + ' ';
     if (previous && referencePrevious?.key === previous.key && referenceNext?.key === next.key &&
@@ -7167,7 +7173,13 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
         ranges.forEach(range=>{range.text=lineTexts.get(range.sourceLine).slice(range.start,range.end);});
         const edits=[],reviewDifferences=[];
         for(let pos=0;pos<operations.length;pos++){
-            const op=operations[pos];if(op.kind==='equal' || op.kind==='artifact')continue;
+            const op=operations[pos];
+            if(op.kind==='equal'){
+                const edit=buildSubtitleReferenceCaseEdit(raw,words[op.i],tokens[op.j]);
+                if(edit)edits.push(edit);
+                continue;
+            }
+            if(op.kind==='artifact')continue;
             const word=words[op.i],ref=tokens[op.j];
             let left=0,right=0;
             for(let k=pos-1;k>=0 && operations[k].kind==='equal';k--)left++;
@@ -8098,11 +8110,15 @@ const createSubtitleReferenceResolver = searchIndex => {
             const candidates = [];
             for (const start of starts) {
                 let i = 0, j = start, exact = 0, substitutions = 0, duplicates = 0, omissions = 0, nameCorrections = 0, nameWords = 0, anchoredCorrections = 0;
-                const edits = [], consumed = [], phraseReviews=[];
+                const edits = [], caseEdits = [], consumed = [], phraseReviews=[];
                 while (i < words.length && j < tokens.length) {
                     const word = words[i], ref = tokens[j];
                     if (consumed.length && ref.sourceLine - consumed[consumed.length - 1].sourceLine > 4) break;
-                    if (word.key === ref.key) { exact++; consumed.push(ref); i++; j++; continue; }
+                    if (word.key === ref.key) {
+                        const edit=buildSubtitleReferenceCaseEdit(raw,word,ref);
+                        if(edit)caseEdits.push(edit);
+                        exact++; consumed.push(ref); i++; j++; continue;
+                    }
                     const span=getSubtitleReferenceSpanMatch(words,i,tokens,j,lineTexts,raw);
                     if(span?.equivalent){exact+=Math.max(span.rawCount,span.refCount);consumed.push(...tokens.slice(j,j+span.refCount));i+=span.rawCount;j+=span.refCount;continue;}
                     if(span && !span.equivalent && span.rawCount!==span.refCount && phraseReviews.length<2) {
@@ -8189,10 +8205,10 @@ const createSubtitleReferenceResolver = searchIndex => {
                 if (changed && (words[0].key !== consumed[0].key || words[words.length - 1].key !== consumed[consumed.length - 1].key) &&
                     (words.length < 7 || exact < words.length - Math.max(2, nameWords))) continue;
                 if(shortReview && contentExact<2)continue;
-                const autoEdits=shortReview?[]:edits;
+                const autoEdits=shortReview?caseEdits:[...edits,...caseEdits];
                 const pendingReviews=shortReview?edits.map(edit=>({side:'difference',text:`${edit.from} → ${edit.to}`,edit})):phraseReviews;
                 let text = raw;
-                for (const edit of [...autoEdits].sort((a, b) => b.start - a.start)) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
+                for (const edit of [...autoEdits].sort((a, b) => b.start - a.start || b.end - a.end)) text = text.slice(0, edit.start) + edit.text + text.slice(edit.end);
                 const ranges = [];
                 for (const ref of consumed) {
                     const last = ranges[ranges.length - 1];
@@ -8201,7 +8217,7 @@ const createSubtitleReferenceResolver = searchIndex => {
                 }
                 if (sequential && sourceLine >= 0 && (ranges[0].sourceLine < sourceLine - 1 || ranges[0].sourceLine > sourceLine + 48)) continue;
                 ranges.forEach(range => { range.text = lineTexts.get(range.sourceLine).slice(range.start, range.end); });
-                candidates.push({ start, text, edits:autoEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.length, changed, trusted:!pendingReviews.length,
+                candidates.push({ start, text, edits:autoEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.length, changed:autoEdits.length>0, trusted:!pendingReviews.length,
                     reviewDifferences:pendingReviews.map(item=>({...item,signature:JSON.stringify(['whole_phrase',ranges,item.edit])})),...(pendingReviews.length?{alignmentMethod:shortReview?'short_sentence_review':'phrase_alignment'}:{}) });
             }
             if (!candidates.length) {
@@ -10019,7 +10035,7 @@ const buildSubtitlePracticeDualTokens = (source, language, nameHints, projection
     const groups = [];
     for (const {edit,start,end} of edits) {
         const raw = projection.raw.slice(edit.start,edit.end);
-        if (!/[\p{L}\p{N}\p{M}]/u.test(edit.text+raw) || edit.kind === 'duplicate') continue;
+        if (!/[\p{L}\p{N}\p{M}]/u.test(edit.text+raw) || edit.kind === 'duplicate' || edit.kind === 'case') continue;
         const rawStart = rawWords.find(word => word.start < edit.start && word.end > edit.start)?.start ?? edit.start;
         const rawEnd = rawWords.find(word => word.start < edit.end && word.end > edit.end)?.end ?? edit.end;
         // The unchanged edge of a raw word can become a separate token on
@@ -10712,7 +10728,9 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
         const hasHints = runs.some(run => run.matched);
         return (
             <span key={key} className="relative inline-block align-baseline max-w-full" data-subtitle-corrected-blank={token.corrected || undefined} style={{ minWidth:pendingLonger?'7em':undefined, paddingBottom: pendingLonger?'3.8em':(answer?.revealed || correct) && token.corrected ? '0.8em' : showGuide ? (part.accepted?.length > 1 ? '1.9em' : '0.95em') : undefined }}>
-                <input type="text" value={value}
+                <input type="text" value={correction?.aligned && correct
+                    ? getSubtitlePracticePartOptions(part).find(expected=>expected.toLowerCase()===value.toLowerCase()) ?? value
+                    : value}
                     readOnly={Boolean(answers[token.index]?.revealed)}
                     data-subtitle-blank={`${token.index}:${part.index}`}
                     data-subtitle-composing={answer?.composing?'true':'false'}

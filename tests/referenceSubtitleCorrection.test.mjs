@@ -16,6 +16,16 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
     const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
+    test('aligned casing follows the reference while an independent omission awaits confirmation: ' + file, () => {
+        const raw='The committee plans to return on December 16, the date of victory day in the country.';
+        const reference=raw.replace('16,','16th,').replace('victory day','Victory Day');
+        const projection=resolver(reference).resolve({text:raw});
+        const result=api.applySubtitleReferencePreference(projection);
+        assert.equal(result.text,reference);
+        assert.equal(result.reviewDifferences.length,1);
+        const original=api.applySubtitleReferencePreference(projection,null,new Set([result.reviewDifferences[0].signature]));
+        assert.equal(original.text,raw.replace('victory day','Victory Day'));
+    });
     test('omitted suffixes are restored before the original comma and share their numeric blank: ' + file, () => {
         for (const [language,raw,reference,ordinal] of [
             ['en','The committee plans to return on December 16, the date announced in the report.',
@@ -423,7 +433,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             ['Gared did not rise to the bait. He was an old man, past fifty.','Garret did not rise to the bait.','Gared did not rise to the bait.'],
             ['“Will saw them,” Gared said. “If he says they are dead, that’s proof enough for me.”',"We'll show them, Garret said. And if he says they're dead, that's proof enough for me.",null],
             ['He wished it had been later rather than sooner.',"He wished he'd been later rather than sooner.",'He wished it had been later rather than sooner.'],
-            ['Will shared his unease. He had been four years on the Wall.',"He'd been four years on the wall.","He'd been four years on the wall."]
+            ['Will shared his unease. He had been four years on the Wall.',"He'd been four years on the wall.","He'd been four years on the Wall."]
         ];
         for(const [ref,raw,expected] of fixtures){
             const result=resolver(ref).resolve({text:raw},{sourceLine:1,sequential:true});
@@ -443,7 +453,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const repeated=resolver(fixtures[1][0]+'\n'+fixtures[1][0]).resolve({text:fixtures[1][1]},{sourceLine:1,sequential:true});
         assert.equal(repeated.aligned,undefined,'identical nearby dialogue remains ambiguous');
         const contraction=resolver(fixtures[4][0]).resolve({text:fixtures[4][1]},{sourceLine:1,sequential:true});
-        assert.equal(contraction.changed,false);assert.equal(contraction.reviewDifferences?.length||0,0);
+        assert.ok(contraction.edits.every(edit=>edit.kind==='case'));assert.equal(contraction.reviewDifferences?.length||0,0);
     });
     test('unanchored whole-book lookup uses ordered phrases when every useful word exceeds the posting limit: ' + file, () => {
         const ref='“We should start back,” Gared urged as the woods began to grow dark around them.';
@@ -499,7 +509,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.equal(result.aligned,true);
         assert.ok(result.reviewDifferences.some(item=>item.edit.from==='A. G. U.' && item.edit.to==='ague'));
         const projected=api.applySubtitleReferencePreference(result);
-        assert.equal(projected.text,raw.replace('A. G. U.','ague').replace('sickling','sickening'));
+        assert.equal(projected.text,raw.replace('Began','began').replace('A. G. U.','ague').replace('sickling','sickening'));
         assert.equal(projected.text.includes('ague.,'),false,'remove abbreviation punctuation together with its letters');
         assert.equal(result.ranges[0].text,original.slice(0,-1),'neither preceding nor following sentences may be borrowed');
         const dual=api.buildSubtitlePracticeDualTokens(projected.text,'en-US',null,projected).find(token=>token.originalText==='A. G. U.');
@@ -537,7 +547,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             const cue={text:raw.replace('hell-bent',form)};
             const projection=resolver(ref).resolve(cue);
             assert.equal(projection.aligned,true,form);
-            assert.equal(projection.changed,false,form);
+            assert.ok(projection.edits.every(edit=>edit.kind==='case'),form);
             assert.equal(projection.reviewDifferences?.length || 0,0,form);
             assert.equal(api.applySubtitleReferencePreference(projection).text,ref.replace('hellbent',form).replace('\n',' '),form+' retains caption compound spelling while adopting reference punctuation');
             assert.equal(api.buildSubtitlePracticeDualTokens(cue.text,'en-US',[],projection).some(token=>token.corrected),false,form);
@@ -708,7 +718,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const ref2="At least 100 people were killed and dozens more injured in an army drone strike on a market in Nyala, in Sudan’s Darfur region, which is controlled by the rebel Rapid Support Forces.";
         const raw2="At least one hundred people were killed and dozens more injured in an army drone strike on a market in Niala in Sudan's Darfur region, which is controlled by the rebel rapid support forces.";
         const mapped=resolver(ref2).resolve({text:raw2});
-        assert.equal(mapped.trusted,true);assert.equal(mapped.text,raw2.replace('Niala','Nyala'));
+        assert.equal(mapped.trusted,true);assert.equal(mapped.text,raw2.replace('Niala','Nyala').replace('rapid support forces','Rapid Support Forces'));
         for(const [digits,words] of [['1,400','one thousand four hundred'],['120','one hundred and twenty'],['53','fifty-three'],['90%','ninety percent'],['1000000','one million']]) {
             const a='The delegation counted '+digits+' confirmed votes in the latest election.';
             const b='The delegation counted '+words+' confirmed votes in the latest election.';

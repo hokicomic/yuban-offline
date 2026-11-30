@@ -865,6 +865,12 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         type(inputs[2],'200');inputs=fields(render(original));assert.equal(inputs[2].props['data-subtitle-part-complete'],true);
         assert.equal(props.subtitle.text,raw);
     });
+    test('a completed blank displays reference case while accepting lowercase typing: ' + file, () => {
+        const render=setup(),text='Victory came after the long campaign.';
+        const props={...base(),text,subtitle:{text:'victory came after the long campaign.'}, correction:{aligned:true,text}};
+        type(fields(render(props))[0],'victory');
+        assert.equal(fields(render(props))[0].props.value,'Victory');
+    });
     test('full captions remain selectable but cannot be edited or inherit a cleared caption draft: ' + file, () => {
         const render=setup(),props=base();
         props.editsRef.current.set(props.subtitle,'.'); // Legacy accidental deletion.
