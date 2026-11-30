@@ -106,7 +106,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     test('native ended dispatches a sentence tick or advances the continuous playlist: ' + file, () => {
         const { c, state, player, timers } = setup();
         let transitions = 0;
-        Object.assign(c, { loopModeRef: { current: 'single' }, markAllSubtitlesWatched() {},
+        Object.assign(c, { loopModeRef: { current: 'single' }, echoModeRef: { current: false }, markAllSubtitlesWatched() {},
             handlePlaylistEnd() { transitions++; } });
         const body = source.match(/onEnded=\{\(\) => \{([\s\S]*?)\}\} \/>/)[1];
         const ended = vm.runInNewContext('() => {' + body + '}', c);
@@ -119,6 +119,9 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         state.playbackMode = 'continuous';
         ended();
         assert.equal(transitions, 1);
+        c.echoModeRef.current = true;
+        ended();
+        assert.equal(transitions, 1, 'echo keeps the completed range available for replay');
     });
     test('manual replay cancels gap lock and verifies A before playing: ' + file, () => {
         const { c, state, player } = setup();

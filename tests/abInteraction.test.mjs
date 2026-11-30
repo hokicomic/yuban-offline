@@ -96,7 +96,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         c.echoEndRef.current = 15;
         assert.equal(c.playerRef.current.playbackRate, 0.75);
         assert.equal(c.echoEndRef.current, 15);
-        // Reaching B must pause and become ready rather than loop back to A.
+        // Reaching B stops playback until the user initiates another pass.
         let tick;
         let pauses = 0;
         c.isEchoMode = true;
@@ -113,7 +113,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         vm.runInNewContext(source.slice(effectStart, source.indexOf('    const seekThenMaybePlay =', effectStart)), c);
         tick();
         assert.equal(pauses, 1);
-        assert.equal(c.echoPhaseRef.current, 'ready');
+        assert.equal(c.echoPhaseRef.current, 'completed');
         assert.equal(seeks.length, validSeeks);
     });
     test('echo initial timeline click selects B, keeps A fixed, and forward exits only after exceeding the original end: ' + file, () => {

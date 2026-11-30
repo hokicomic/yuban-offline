@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.345 · echo-space-pause-resume";
+const APP_VERSION = "v5.346 · echo-space-replay-on-complete";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11362,7 +11362,7 @@ export default function GeminiPlayer() {
     const [echoEnd, setEchoEnd] = useState(0);
     const [echoHasStart, setEchoHasStart] = useState(false);
     const [echoHasEnd, setEchoHasEnd] = useState(false);
-    const [echoPhase, setEchoPhase] = useState('selecting'); // selecting | listening | ready
+    const [echoPhase, setEchoPhase] = useState('selecting'); // selecting | listening | ready | completed
     const [echoNotice, setEchoNotice] = useState("");
     const fixedToolbarRef = useRef(null);
 
@@ -12772,7 +12772,7 @@ export default function GeminiPlayer() {
     useEffect(() => {
         const player = playerRef.current;
         if (!isEchoMode || !player) return undefined;
-        const onEchoTimeUpdate = () => {
+        const onEchoTimeUpdate = event => {
             if (!echoModeRef.current || mediaSeekRef.current.active || player.seeking) return;
             const { start, end } = getEchoPlaybackRange();
             if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
@@ -12785,8 +12785,8 @@ export default function GeminiPlayer() {
                 return;
             }
             setCurrentTime(player.currentTime);
-            // Paused timeupdate/seeked events are not a new playback pass.
-            if (player.paused) return;
+            // Native media may already be paused when it emits ended at B.
+            if (echoPhaseRef.current === 'completed' || (player.paused && event?.type !== 'ended')) return;
             if (player.currentTime < end - 0.025) return;
             if (echoPhaseRef.current === 'selecting') {
                 seekThenMaybePlay(start, true);
@@ -12796,12 +12796,16 @@ export default function GeminiPlayer() {
             // native seek, which can collide with the next replay on mobile.
             player.pause();
             setIsPlaying(false);
-            echoPhaseRef.current = 'ready';
-            setEchoPhase('ready');
-            setEchoNotice('已播放完成。請先聽腦中的回音，再自行覆誦；需要時按「重聽」。');
+            echoPhaseRef.current = 'completed';
+            setEchoPhase('completed');
+            setEchoNotice('已播放完成。請先聽腦中的回音，再自行覆誦；按空白鍵可重聽一次。');
         };
         player.addEventListener('timeupdate', onEchoTimeUpdate);
-        return () => player.removeEventListener('timeupdate', onEchoTimeUpdate);
+        player.addEventListener('ended', onEchoTimeUpdate);
+        return () => {
+            player.removeEventListener('timeupdate', onEchoTimeUpdate);
+            player.removeEventListener('ended', onEchoTimeUpdate);
+        };
     }, [isEchoMode]);
 
     const requestMediaPlay = ({ quiet = false } = {}) => {
@@ -14142,10 +14146,16 @@ export default function GeminiPlayer() {
         const echo = echoModeRef.current;
         if (echo) {
             const {start,end} = getEchoPlaybackRange();
+            if (!(end > start)) return;
             const at = player.currentTime;
             const ready = echoPhaseRef.current === 'ready';
-            if (!(end > start) || at < start - 0.025 || at >= end || (ready && at >= end - 0.025)) return;
-            if (ready) {
+            const completed = echoPhaseRef.current === 'completed';
+            if (completed && at >= end - 0.025) {
+                playEchoRangeOnce();
+                return;
+            }
+            if (at < start - 0.025 || at >= end || (ready && at >= end - 0.025)) return;
+            if (ready || completed) {
                 echoPhaseRef.current = 'listening';
                 setEchoPhase('listening');
             }
@@ -14545,7 +14555,7 @@ export default function GeminiPlayer() {
         return monitorMediaPlayback(player, {
             isSuppressed: () => mediaSeekRef.current.active || mediaPlayRef.current.active || progressSeekRef.current.dragging ||
                 isGapPausing.current || isWaitingShadowRef.current || showModal || isSurvivalMode ||
-                (echoModeRef.current && echoPhaseRef.current === 'ready'),
+                (echoModeRef.current && ['ready', 'completed'].includes(echoPhaseRef.current)),
             onState: state => {
                 setIsPlaying(state === 'playing');
                 if (state === 'playing') { mediaPlayRef.current.recoverySource = null; setSeekNotice(''); }
@@ -24797,6 +24807,7 @@ ${userQ}`;
                                 if(tickReviewPlayback(reviewPlaybackRef.current,true))return;
                                 // Ensure progress reaches 100% when the media completes
                                 markAllSubtitlesWatched();
+                                if (echoModeRef.current) return;
                                 // In sentence-loop drill, never auto-switch track at media end.
                                 if (loopModeRef.current === 'single' && latestStateRef.current.playbackMode !== 'continuous') {
                                     // The last sentence may end exactly at media EOF, before a heartbeat.
@@ -25300,7 +25311,7 @@ ${userQ}`;
                                 </div>
                                 <div className="mt-2 flex items-center justify-center gap-2" data-subtitle-focus-restore>
                                     <button type="button" onClick={() => shiftEchoRange(-1)} aria-keyshortcuts="-" className="px-3 py-1 rounded-full border border-orange-300 bg-white text-orange-700 text-xs font-bold disabled:opacity-40" title="往前一段：新 B＝原 A，區段時長不變">向後</button>
-                                    <button type="button" onClick={() => playEchoRangeOnce()} title="從 A 點重聽目前片段" className="px-3 py-1 rounded-full bg-orange-600 text-white text-xs font-bold hover:bg-orange-700">重聽一次</button>
+                                    <button type="button" onClick={() => playEchoRangeOnce()} title="從 A 點重聽目前片段；播完後也可按空白鍵" className="px-3 py-1 rounded-full bg-orange-600 text-white text-xs font-bold hover:bg-orange-700">重聽一次</button>
                                     <button type="button" onClick={() => shiftEchoRange(1)} aria-keyshortcuts="/" className="px-3 py-1 rounded-full border border-orange-300 bg-white text-orange-700 text-xs font-bold disabled:opacity-40" title="往後一段：新 A＝原 B；B 已超過原終點時結束回音法">向前</button>
                                 </div>
                             </div>
