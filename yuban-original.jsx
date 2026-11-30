@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.343 · study-note-rich-paste-and-resize";
+const APP_VERSION = "v5.344 · stable-reference-sentence-boundaries";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7316,6 +7316,15 @@ const groupWordStrategySubtitles = (cues,index) => {
     flush();
     const keys=text=>tokenizeSubtitleReferenceWords(text).map(word=>word.key);
     const heads=new Map();
+    const headKeys=(words,allowOneDifference)=>{
+        const head=words.slice(0,4);
+        if(head.length<4)return [];
+        const keys=[head.join(' ')];
+        if(allowOneDifference){
+            for(let i=0;i<head.length;i++)keys.push(head.map((word,j)=>i===j?'':word).join(' '));
+        }
+        return keys;
+    };
     for(const text of new Set(sentences)) {
         if(requiresUnicodeSubtitleComparison(text))continue;
         const words=keys(text);
@@ -7323,8 +7332,13 @@ const groupWordStrategySubtitles = (cues,index) => {
         for(let skip=0;skip<=Math.min(3,words.length-12);skip++) {
             const omitted=words.slice(0,skip);
             if(omitted.some(word=>/^(?:no|not|never|neither|without|cannot)$/u.test(word) || /\d/u.test(word)))continue;
-            const head=words.slice(skip,skip+4).join(' '),entries=heads.get(head) || [];
-            entries.push({text,words,skip});heads.set(head,entries);
+            const candidate={text,words,skip};
+            // Leave independent evidence at both ends for an imperfect opening.
+            // A candidate still needs the complete spoken span to map below.
+            for(const head of headKeys(words.slice(skip,skip+4),skip===0 && words.length>=10)){
+                const entries=heads.get(head) || [];
+                entries.push(candidate);heads.set(head,entries);
+            }
         }
     }
     const result=[];
@@ -7336,7 +7350,9 @@ const groupWordStrategySubtitles = (cues,index) => {
             if(requiresUnicodeSubtitleComparison(cues[k].text) || cues[k].start-cues[k-1].end>1)break;
             leading.push(...keys(cues[k].text));
         }
-        const candidates=heads.get(leading.slice(0,4).join(' ')) || [];
+        const [exactHead,...alternateHeads]=headKeys(leading,true);
+        const exactCandidates=new Set(heads.get(exactHead) || []);
+        const candidates=new Set([...exactCandidates,...alternateHeads.flatMap(head=>heads.get(head) || [])]);
         const matches=[];
         for(const candidate of candidates) {
             // A word already assigned to the preceding cue is not an ASR
@@ -7361,19 +7377,21 @@ const groupWordStrategySubtitles = (cues,index) => {
                 if(projection.aligned && mapped.length===1 &&
                     mapped[0].start===referenceWords[candidate.skip].start && mapped[0].end===referenceWords.at(-1).end &&
                     (!candidate.skip || missingPrefix))
-                    matches.push({end:j,text:raw,reference:candidate.text,
+                    matches.push({end:j,text:raw,reference:candidate.text,exactHead:exactCandidates.has(candidate),
                         prefix:missingPrefix?candidate.text.slice(0,referenceWords[candidate.skip].start):''});
                 break;
             }
         }
         // Repeated wording in the book is harmless here: this operation only
         // joins the same adjacent audio cues, and does not choose corrections.
-        const endings=[...new Set(matches.map(match=>match.end))];
-        const originals=[...new Set(matches.map(match=>match.reference))];
-        if(endings.length===1 && originals.length===1 && (endings[0]>i || matches[0].prefix)) {
+        const exactMatches=matches.filter(match=>match.exactHead);
+        const preferred=exactMatches.length ? exactMatches : matches;
+        const endings=[...new Set(preferred.map(match=>match.end))];
+        const originals=[...new Set(preferred.map(match=>match.reference))];
+        if(endings.length===1 && originals.length===1 && (endings[0]>i || preferred[0].prefix)) {
             const end=endings[0];
-            result.push({...cues[i],end:cues[end].end,text:matches[0].text,referenceSentenceGroup:true,
-                referenceSentenceText:matches[0].reference,referenceSentencePrefix:matches[0].prefix,sourceCues:cues.slice(i,end+1)});
+            result.push({...cues[i],end:cues[end].end,text:preferred[0].text,referenceSentenceGroup:true,
+                referenceSentenceText:preferred[0].reference,referenceSentencePrefix:preferred[0].prefix,sourceCues:cues.slice(i,end+1)});
             i=end;changed=true;
         } else result.push(cues[i]);
     }
@@ -11276,12 +11294,13 @@ export default function GeminiPlayer() {
         allowWholeDocumentFallback: !/(?:知識點|knowledge\s*point|lrc)/i.test(embeddedKnowledgeFileInfo?.filename || '')
     }), [embeddedKnowledgeText, embeddedKnowledgeFileInfo?.filename]);
     const referenceTimedSubtitles = useMemo(() => {
-        if(!useReferenceSentences || !referenceSubtitleCorrectionEnabled || embeddedKnowledgeLoading ||
+        if(!useReferenceSentences || embeddedKnowledgeLoading ||
             embeddedKnowledgeError || !practiceReferenceIndex.entries.length || !rawSubtitles.length)return null;
+        // Grouping belongs to the full-sentence setting even when correction is off.
         // A reference sentence boundary can join timed cues, but cannot
         // subdivide one. Always start from the source file's timing.
         return groupSubtitlesByReferenceSentences(rawSubtitles,practiceReferenceIndex);
-    },[rawSubtitles,practiceReferenceIndex,useReferenceSentences,referenceSubtitleCorrectionEnabled,embeddedKnowledgeLoading,embeddedKnowledgeError]);
+    },[rawSubtitles,practiceReferenceIndex,useReferenceSentences,embeddedKnowledgeLoading,embeddedKnowledgeError]);
     const subtitles = referenceTimedSubtitles || subtitleSegments;
     const previousPracticeSubtitlesRef = useRef(subtitles);
     const previousPracticeSegmentsRef = useRef(subtitleSegments);

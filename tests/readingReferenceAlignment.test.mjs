@@ -18,9 +18,9 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const helpers=source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
  const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
  const timelineCode=source.slice(source.indexOf('    const referenceTimedSubtitles = useMemo'),source.indexOf('    const previousPracticeSubtitlesRef'));
- const practiceTimeline=(cues,index,smart=cues,enabled=true)=>vm.runInNewContext(timelineCode+'\nsubtitles',{
+ const practiceTimeline=(cues,index,smart=cues,enabled=true,correction=true)=>vm.runInNewContext(timelineCode+'\nsubtitles',{
   useMemo:fn=>fn(),rawSubtitles:cues,practiceReferenceIndex:index,subtitleSegments:smart,useReferenceSentences:enabled,
-  referenceSubtitleCorrectionEnabled:true,embeddedKnowledgeLoading:false,embeddedKnowledgeError:'',
+  referenceSubtitleCorrectionEnabled:correction,embeddedKnowledgeLoading:false,embeddedKnowledgeError:'',
   groupSubtitlesByReferenceSentences:api.groupSubtitlesByReferenceSentences
  });
  const setup=async(ref,raw)=>{
@@ -133,11 +133,35 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const first={text:'むかしむかし、ある村に、',start:2,end:4};
   const tail={text:'おじいさんがいました。',start:4.2,end:7};
   const next={text:'ある日、おじいさんは山へ行きました。',start:7.5,end:12};
-  const timed=practiceTimeline([first,tail,next],index);
+  const cues=[first,tail,next];
+  const timed=practiceTimeline(cues,index);
+  assert.deepEqual(practiceTimeline(cues,index,cues,true,false),timed);
   assert.equal(timed.length,2);
   assert.equal(timed[0].start,first.start);assert.equal(timed[0].end,tail.end);
   assert.equal(timed[0].sourceCues[0],first);assert.equal(timed[0].sourceCues[1],tail);
   assert.equal(timed[1],next);
+ });
+ test('a corrected word near the opening does not truncate a whole-cue sentence: '+file,()=>{
+  const first={text:'Ukrainian drones had early attacked a Russian cargo vessel in the Baltic Sea, which',start:20.78,end:26.48};
+  const tail={text:'caught fire and drifted into Finnish waters.',start:26.48,end:29.71};
+  const next={text:'Meanwhile, three Russian cruise missiles crossed into Polish territory and crashed.',start:29.71,end:35.17};
+  const reference=first.text.replace('early','earlier').replace('Sea','sea')+' '+tail.text;
+  const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference+' '+next.text);
+  const cues=[first,tail,next], snapshot=JSON.stringify(cues);
+  const timed=practiceTimeline(cues,index);
+  assert.deepEqual(practiceTimeline(cues,index,cues,true,false),timed);
+  assert.equal(timed.length,2);
+  assert.equal(timed[0].text,first.text+' '+tail.text);
+  assert.equal(timed[0].start,20.78);assert.equal(timed[0].end,29.71);
+  assert.equal(timed[1],next);
+  const resolver=api.createSubtitleReferenceResolver(index);
+  const projection=resolver.resolveWithNeighbours(timed[0],null,next);
+  assert.equal(api.applySubtitleReferencePreference(projection).text,reference);
+  assert.match(projection.ranges[0].text,/Finnish waters$/u);
+  assert.equal(JSON.stringify(cues),snapshot);
+  assert.equal(practiceTimeline([first,next],index)[0],first,'do not invent a missing tail');
+  const ambiguous=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference+' '+reference.replace('earlier','once'));
+  assert.equal(practiceTimeline(cues,ambiguous)[0],first,'competing reference spans remain unmerged');
  });
  test('the three original short dialogue cues find their own reference ranges and keep their timestamps: '+file,async()=>{
   const ref='｜雨《あめ》ですか？｜飴《あめ》ですか？\n\n｜箸《はし》を　ください。\n\n｜橋《はし》ですか？\n\nいいえ、｜箸《はし》です。｜箸《はし》を　ください。\n\nきれいな｜花《はな》ですね。';
