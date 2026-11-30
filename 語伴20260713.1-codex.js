@@ -682,7 +682,10 @@ function getReferenceDecisionChoices(items,cue,projection) {
     const decisions=new Map((items || []).filter(item=>item.cue===cue).map(item=>[item.change,item.choice]));
     const accepted=new Set(),originals=new Set();
     for(const suggestion of [...(projection?.boundaryOmissions || []),...(projection?.reviewDifferences || [])]) {
-        const choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
+        let choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
+        const {edit}=suggestion;
+        if(!choice && Number.isInteger(edit.legacyInsertAt))
+            choice=decisions.get(JSON.stringify([suggestion.side,edit.legacyInsertAt,edit.legacyInsertAt,edit.to+' ']));
         if(choice==='text')accepted.add(suggestion.signature);
         if(choice==='original')originals.add(suggestion.signature);
     }
@@ -914,7 +917,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.349 · completed-caption-copy";
+const APP_VERSION = "v5.350 · reference-omission-punctuation";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7968,6 +7971,24 @@ const locateSubtitleReferenceFollowing = (words,tokens,lineTexts,lineStarts,line
         reviewDifferences,boundaryOmissions:[],alignmentMethod:'adjacent_cue'};
 };
 
+const buildSubtitleReferenceOmission = (raw, previous, next, referencePrevious, missing, referenceNext, lineTexts) => {
+    let at = next.start, text = missing.text + ' ';
+    if (previous && referencePrevious?.key === previous.key && referenceNext?.key === next.key &&
+        referencePrevious.sourceLine === missing.sourceLine && referenceNext.sourceLine === missing.sourceLine) {
+        const line = lineTexts.get(missing.sourceLine);
+        const before = line.slice(referencePrevious.end, missing.start);
+        const after = line.slice(missing.end, referenceNext.start);
+        // If only the token is missing, insert it at its original position
+        // within the unchanged gap, including when it attaches to a number.
+        if (raw.slice(previous.end,next.start) === before + after) {
+            at = previous.end + before.length;
+            text = missing.text;
+        }
+    }
+    return {start:at,end:at,text,from:'',to:missing.text,kind:'omission',
+        ...(text === missing.text ? {legacyInsertAt:next.start} : {})};
+};
+
 const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {sourceLine=-1,sequential=false}={}) => {
     const n=words.length, maxCost=3, band=3;
     if (n<6 || (n<8 && sourceLine<0)) return null;
@@ -8049,7 +8070,7 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
                 automatic=n>=10 && coverage>=0.90 && content>=4 && anchored && !word.numeric && !ref.numeric &&
                     !SUBTITLE_REFERENCE_PROTECTED_WORDS.has(word.key) && !SUBTITLE_REFERENCE_PROTECTED_WORDS.has(ref.key);
             } else if(op.kind==='missing'){
-                edit={start:word.start,end:word.start,text:ref.text+' ',from:'',to:ref.text,kind:'omission'};
+                edit=buildSubtitleReferenceOmission(raw,words[op.i-1],word,tokens[op.j-1],ref,tokens[op.j+1],lineTexts);
                 automatic=coverage>=0.90 && left>=2 && right>=2 && ['a','an','the'].includes(ref.key);
             } else {
                 const previous=words[op.i-1];
@@ -8995,7 +9016,7 @@ const createSubtitleReferenceResolver = searchIndex => {
                         words[i - 1].key === tokens[j - 1]?.key && words[i - 2].key === tokens[j - 2]?.key &&
                         word.key === tokens[j + 1]?.key && words[i + 1].key === tokens[j + 2]?.key &&
                         ref.sourceLine === tokens[j + 1]?.sourceLine) {
-                        edits.push({ start: word.start, end: word.start, text: ref.text + ' ', from: '', to: ref.text, kind: 'omission' });
+                        edits.push(buildSubtitleReferenceOmission(raw,words[i-1],word,tokens[j-1],ref,tokens[j+1],lineTexts));
                         omissions++; consumed.push(ref); j++; continue;
                     }
                     const name = nameCorrections < 2 ? findSubtitleReferenceNameMatch(words, i, tokens, j, lineTexts) : null;

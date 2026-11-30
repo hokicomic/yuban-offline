@@ -16,6 +16,26 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
     const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
+    test('omitted suffixes are restored before the original comma and share their numeric blank: ' + file, () => {
+        for (const [language,raw,reference,ordinal] of [
+            ['en','The committee plans to return on December 16, the date announced in the report.',
+                'The committee plans to return on December 16th, the date announced in the report.','16th'],
+            ['fr','Le rapport indique que le groupe visitera le 16, puis rentrera au village.',
+                'Le rapport indique que le groupe visitera le 16e, puis rentrera au village.','16e']
+        ]) {
+            const projection=resolver(reference).resolve({text:raw});
+            const result=api.applySubtitleReferencePreference(projection);
+            assert.equal(result.text,reference);
+            const tokens=api.buildSubtitlePracticeDualTokens(result.text,language,[],result);
+            assert.equal(tokens.map(token=>token.text ?? token.parts.map(part=>part.text).join('')).join(''),reference);
+            const corrected=tokens.find(token=>token.correctedText===ordinal);
+            assert.equal(corrected?.originalText,'16');
+            const suggestion=projection.reviewDifferences.find(item=>item.edit.to===ordinal.slice(2));
+            const oldAt=raw.indexOf(language==='en'?'the date':'puis');
+            const saved=[{cue:'cue',change:JSON.stringify(['difference',oldAt,oldAt,ordinal.slice(2)+' ']),choice:'original'}];
+            assert.ok(getReferenceDecisionChoices(saved,'cue',projection).originals.has(suggestion.signature));
+        }
+    });
     test('full-reference sentence practice joins adjacent timed cues and retains raw captions: ' + file, () => {
         const first='After a quick wash, Vera dons her morning gear—a polo shirt with a Ralph Lauren logo so big that it covers her entire left breast';
         const tail='(well, okay, thanks to the ravages of time and gravity, it covers the top half of her breast) and sweatpants.';

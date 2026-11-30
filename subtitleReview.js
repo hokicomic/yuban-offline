@@ -48,7 +48,10 @@ export function getReferenceDecisionChoices(items,cue,projection) {
     const decisions=new Map((items || []).filter(item=>item.cue===cue).map(item=>[item.change,item.choice]));
     const accepted=new Set(),originals=new Set();
     for(const suggestion of [...(projection?.boundaryOmissions || []),...(projection?.reviewDifferences || [])]) {
-        const choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
+        let choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
+        const {edit}=suggestion;
+        if(!choice && Number.isInteger(edit.legacyInsertAt))
+            choice=decisions.get(JSON.stringify([suggestion.side,edit.legacyInsertAt,edit.legacyInsertAt,edit.to+' ']));
         if(choice==='text')accepted.add(suggestion.signature);
         if(choice==='original')originals.add(suggestion.signature);
     }
