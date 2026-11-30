@@ -914,7 +914,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.347 · whole-cue-merge-and-checkbox-focus";
+const APP_VERSION = "v5.348 · timeline-playback-focus";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11278,6 +11278,11 @@ const isSubtitlePracticeTextHit = (event) => {
         }
     }
     return false;
+};
+
+const restorePlaybackFocusAfterTimelinePointer = event => {
+    if (event.button !== 0) return;
+    event.currentTarget.ownerDocument.querySelector('[data-subtitle-playback-surface]')?.focus({preventScroll:true});
 };
 
 const restorePlaybackFocusAfterSubtitleCheckbox = event => {
@@ -25300,7 +25305,7 @@ ${userQ}`;
         <>
                         {playbackMode === 'sentence' && !isEchoMode && sentenceSub && (
                             <div className="mx-4 mt-2" aria-label="單句 A-B 播放範圍">
-                                <div ref={sentenceTimelineRef} className="relative h-14 touch-none select-none">
+                                <div ref={sentenceTimelineRef} onPointerUp={restorePlaybackFocusAfterTimelinePointer} className="relative h-14 touch-none select-none">
                                     <label className="absolute bottom-0 left-1/2 -translate-x-1/2 z-30 flex items-center gap-1 bg-white px-1 text-[10px] leading-3 text-blue-800 cursor-pointer">
                                         <input type="checkbox" checked={sentenceAbLinked} onChange={event => setSentenceAbLinked(event.target.checked)} className="h-3 w-3 accent-blue-600" />
                                         <span data-ab-mode="sentence">單句 ·</span> AB 連動
@@ -26111,7 +26116,10 @@ ${userQ}`;
                                 onKeyDown={(event) => {
                                     if (['ArrowLeft', 'ArrowRight', 'Home', 'End', 'PageUp', 'PageDown'].includes(event.key)) beginProgressSeek(event);
                                 }}
-                                onPointerUp={(event) => commitProgressSeek(Number(event.currentTarget.value))}
+                                onPointerUp={event => {
+                                    commitProgressSeek(Number(event.currentTarget.value));
+                                    restorePlaybackFocusAfterTimelinePointer(event);
+                                }}
                                 onPointerCancel={() => commitProgressSeek(lastUserSeekValueRef.current)}
                                 onLostPointerCapture={() => commitProgressSeek(lastUserSeekValueRef.current)}
                                 onBlur={() => commitProgressSeek(lastUserSeekValueRef.current)}
@@ -26133,7 +26141,7 @@ ${userQ}`;
                                     </div>
                                     <button type="button" onClick={stopEchoMode} data-subtitle-focus-restore className="px-2.5 py-1 rounded-full border border-orange-300 bg-white text-[11px] font-bold text-orange-700 hover:bg-orange-100">結束回音法</button>
                                 </div>
-                                <div ref={echoTimelineRef} className="relative h-16 touch-none select-none" aria-label="回音法 A-B 片段進度條" data-ab-mode="echo">
+                                <div ref={echoTimelineRef} onPointerUp={restorePlaybackFocusAfterTimelinePointer} className="relative h-16 touch-none select-none" aria-label="回音法 A-B 片段進度條" data-ab-mode="echo">
                                     <div className="absolute left-0 right-0 top-1/2 -translate-y-1/2 h-2 rounded-full bg-orange-200" />
                                     {['start', 'end'].map((edge) => (
                                         <div
