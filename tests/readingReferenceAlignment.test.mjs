@@ -163,6 +163,38 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const ambiguous=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference+' '+reference.replace('earlier','once'));
   assert.equal(practiceTimeline(cues,ambiguous)[0],first,'competing reference spans remain unmerged');
  });
+ test('reference mode preserves a whole-cue smart merge when two opening tokens differ: '+file,()=>{
+  const cues=[
+   {start:171.18,end:177.9,text:'Lawyers for Parastu Amadi, an Iranian singer who in 2024 performed without wearing'},
+   {start:177.9,end:183.75,text:'the mandatory hijab, said that she and members of her band and a producer have been'},
+   {start:183.75,end:185.63,text:'flogged as punishment.'},
+   {start:185.63,end:190,text:'The next story begins here.'}
+  ];
+  const merged=cues.slice(0,3).map(cue=>cue.text).join(' ');
+  const reference=merged.replace('Parastu Amadi','Parastoo Ahmadi');
+  const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference+' '+cues[3].text);
+  const smart=api.generateSmartSubtitles(cues,0,3,3,'en','covered');
+  assert.equal(smart[0].text,merged);
+  const timed=practiceTimeline(cues,index,smart);
+  assert.deepEqual(practiceTimeline(cues,index,smart,true,false),timed);
+  assert.equal(timed.length,2);
+  assert.equal(timed[0].start,171.18);assert.equal(timed[0].end,185.63);
+  assert.equal(timed[0].text,merged);assert.deepEqual(timed[0].sourceCues,cues.slice(0,3));
+  assert.equal(timed[1],cues[3]);
+  const result=api.createSubtitleReferenceResolver(index).resolveWithNeighbours(timed[0],null,timed[1]);
+  assert.equal(api.applySubtitleReferencePreference(result).text,reference);
+  for(const invalid of [{...smart[0],end:184},{...smart[0],text:merged.replace('without wearing','')}])
+   assert.equal(practiceTimeline(cues,index,[invalid,smart[1]])[0],cues[0]);
+ });
+ test('existing whole-cue merges do not require space-separated or Latin text: '+file,()=>{
+  for(const [first,last] of [['ข้อความภาษาไทย','ต่อเนื่อง'],['هذا نص','عربي متصل'],['これは','ひとつです。'],['Cafe\u0301 et','une suite.']]){
+   const cues=[{start:2,end:4,text:first},{start:4,end:5,text:last}];
+   const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n別の参考資料です。');
+   const segments=[{start:2,end:5,text:first+' '+last}];
+   assert.equal(practiceTimeline(cues,index,segments)[0].end,5);
+   assert.equal(practiceTimeline(cues,index,[{...segments[0],start:2.5}])[0],cues[0]);
+  }
+ });
  test('the three original short dialogue cues find their own reference ranges and keep their timestamps: '+file,async()=>{
   const ref='｜雨《あめ》ですか？｜飴《あめ》ですか？\n\n｜箸《はし》を　ください。\n\n｜橋《はし》ですか？\n\nいいえ、｜箸《はし》です。｜箸《はし》を　ください。\n\nきれいな｜花《はな》ですね。';
   const cues=[

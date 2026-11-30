@@ -914,7 +914,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.346 · echo-space-replay-on-complete";
+const APP_VERSION = "v5.347 · whole-cue-merge-and-checkbox-focus";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8162,10 +8162,42 @@ const getSubtitleReferenceSentenceText = (ranges, lineTexts) => {
 // Build practice units from complete book sentences, while keeping the original
 // cue objects/timestamps untouched. Only contiguous, fully covered sentences
 // can replace the existing segmentation; unmatched material stays as it was.
-const groupSubtitlesByReferenceSentences = (cues, index) => {
+const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) => {
     if (!cues?.length || !index?.entries?.length) return cues;
     const grouped = groupWordStrategySubtitles(cues,index);
-    return groupUnicodeSubtitlesByReferenceSentences(grouped,index);
+    const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,index);
+    return preserveWholeCueSubtitleMerges(referenceSegments,baseSegments);
+};
+
+// Keep an existing merge only when it uses whole original cues, with the
+// same text and endpoints. Estimated splits and explicit reference matches
+// (including their original cue associations) take no part in this fallback.
+const preserveWholeCueSubtitleMerges = (cues, baseSegments) => {
+    if (cues === baseSegments || !baseSegments?.length) return cues;
+    const byStart = new Map(baseSegments.map(segment => [segment.start, segment]));
+    const compact = text => text.replace(/\s+/gu, '');
+    const result = [];
+    let changed = false;
+    for (let i=0;i<cues.length;i++) {
+        const first = cues[i], segment = byStart.get(first.start);
+        if (!segment || !(segment.end > first.end) || first.referenceSentenceGroup) {
+            result.push(first);
+            continue;
+        }
+        let last = i;
+        while (cues[last].end < segment.end && last+1<cues.length) {
+            const previous = cues[last], next = cues[last+1];
+            if (next.referenceSentenceGroup || next.start < previous.start || next.start-previous.end > 1) break;
+            last++;
+        }
+        const sourceCues = last>i && cues[last].end===segment.end ? cues.slice(i,last+1) : [];
+        if (sourceCues.length && sourceCues.map(cue=>compact(cue.text)).join('')===compact(segment.text)) {
+            result.push({...first,end:segment.end,text:segment.text,sourceCues});
+            i=last;
+            changed=true;
+        } else result.push(first);
+    }
+    return changed ? result : cues;
 };
 
 const groupWordStrategySubtitles = (cues,index) => {
@@ -11248,6 +11280,11 @@ const isSubtitlePracticeTextHit = (event) => {
     return false;
 };
 
+const restorePlaybackFocusAfterSubtitleCheckbox = event => {
+    if (event.target.type !== 'checkbox') return;
+    event.currentTarget.closest('[data-subtitle-playback-surface]')?.focus({preventScroll:true});
+};
+
 const createPlaybackShortcutHandler = getState => {
     let handledKey = null;
     return event => {
@@ -11709,7 +11746,7 @@ const getStoredSubtitlePanelLayout = value => {
     };
 };
 
-const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false,resizable=false,layoutKey}) => {
+const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=false,movable=false,resizable=false,focusOnOpen=true,layoutKey}) => {
     const [initialLayout] = useState(()=>getStoredSubtitlePanelLayout(readStudyNotePreference(layoutKey)));
     const panel = useRef(null), clearDrag = useRef(null), dragged = useRef(initialLayout.position);
     const [position,setPosition] = useState(null);
@@ -11741,7 +11778,7 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
         const node=panel.current, doc=node?.ownerDocument, win=doc?.defaultView;
         if(!open || !win)return;
         place();
-        node.focus({preventScroll:true});
+        if (focusOnOpen) node.focus({preventScroll:true});
         const outside=event=>{if(!node.contains(event.target) && !anchor?.contains(event.target) && !event.target?.closest?.('[data-subtitle-review-trigger]'))onClose();};
         const observer=typeof win.ResizeObserver==='function'?new win.ResizeObserver(place):null;
         observer?.observe(node);
@@ -11759,7 +11796,7 @@ const SubtitleFloatingPanel = ({open=true,id,title,anchor,onClose,children,wide=
             win.visualViewport?.removeEventListener('resize',place);
             win.visualViewport?.removeEventListener('scroll',place);
         };
-    },[open,place,anchor,onClose]);
+    },[open,place,anchor,onClose,focusOnOpen]);
     React.useLayoutEffect(()=>{if(open && size)place();},[open,place,size]);
     const startPanelGesture = (event, action) => {
         if(event.button!==0)return;
@@ -12040,7 +12077,7 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         }
     };
     const modeStyle=active=>`rounded px-2 py-1 ${active?'bg-blue-100 text-blue-800':'hover:bg-slate-100'}`;
-    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} layoutKey={STUDY_NOTE_LAYOUT_KEY} movable resizable>
+    return <SubtitleFloatingPanel open={open} id="subtitle-study-notes" title="學習筆記" onClose={onClose} layoutKey={STUDY_NOTE_LAYOUT_KEY} movable resizable focusOnOpen={false}>
         <style>{STUDY_NOTE_MARKDOWN_STYLE}</style>
         <div className="mb-2 flex shrink-0 flex-wrap items-center justify-between gap-1 text-xs">
             <div className="flex gap-1" aria-label="筆記模式">
@@ -12178,8 +12215,8 @@ export default function App() {
         // Grouping belongs to the full-sentence setting even when correction is off.
         // A reference sentence boundary can join timed cues, but cannot
         // subdivide one. Always start from the source file's timing.
-        return groupSubtitlesByReferenceSentences(rawSubtitles,practiceReferenceIndex);
-    },[rawSubtitles,practiceReferenceIndex,useReferenceSentences,embeddedKnowledgeLoading,embeddedKnowledgeError]);
+        return groupSubtitlesByReferenceSentences(rawSubtitles,practiceReferenceIndex,subtitleSegments);
+    },[rawSubtitles,subtitleSegments,practiceReferenceIndex,useReferenceSentences,embeddedKnowledgeLoading,embeddedKnowledgeError]);
     const subtitles = referenceTimedSubtitles || subtitleSegments;
     const previousPracticeSubtitlesRef = useRef(subtitles);
     const previousPracticeSegmentsRef = useRef(subtitleSegments);
@@ -25888,7 +25925,7 @@ ${userQ}`;
                     <div className={`w-full flex-1 min-h-0 flex flex-col ${!mediaSrc ? 'opacity-50 pointer-events-none' : ''}`}>
                         {/* LARGE SUBTITLE CARD */}
                         <div className="relative group flex-1 min-h-0 outline-none focus-visible:ring-2 focus-visible:ring-blue-400"
-                            role="group" aria-label={isSubtitleBlankMode ? '字幕區：填空模式' : '字幕區：全文模式'} tabIndex={0}
+                            role="group" aria-label={isSubtitleBlankMode ? '字幕區：填空模式' : '字幕區：全文模式'} tabIndex={0} data-subtitle-playback-surface
                             title={isSubtitleBlankMode ? '輸入 ? 以紅字揭示單字；. 切換回音法；點字幕空白處顯示全文' : '點字幕空白處切換填空'}
                             onClick={event => {
                                 if (isSubtitlePracticeTextHit(event)) return;
@@ -25902,7 +25939,8 @@ ${userQ}`;
                                 }
                             }}>
                             <div ref={subtitleCardRef} className="w-full h-full rounded-xl px-3 py-2 text-center flex flex-col items-stretch justify-start overflow-auto border bg-white border-gray-200 shadow-sm">
-                                <div data-subtitle-compact-controls className="mb-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-left text-xs text-slate-600" onClick={event=>event.stopPropagation()}>
+                                <div data-subtitle-compact-controls className="mb-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-left text-xs text-slate-600"
+                                    onClick={event=>event.stopPropagation()} onChange={restorePlaybackFocusAfterSubtitleCheckbox}>
                                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                                         <button type="button" disabled={!reviewSession} aria-expanded={captionPopover?.type==='review' && Boolean(reviewSession)}
                                             aria-controls="subtitle-review-panel" onClick={event=>{
@@ -25922,7 +25960,7 @@ ${userQ}`;
                                             <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
                                                 <input type="checkbox" checked={referenceSubtitleCorrectionEnabled} onChange={event=>setReferenceSubtitleCorrectionEnabled(event.target.checked)} />參照校正字幕
                                             </label>
-                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="以字幕檔時間為準。只有原文完整句橫跨相鄰字幕時才合併；同一時間段內的多句一起顯示及播放。">
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="依原文合併相鄰字幕，保留沿用字幕檔完整時間的合併。">
                                                 <input type="checkbox" checked={useReferenceSentences} onChange={event=>setUseReferenceSentences(event.target.checked)} />原文完整句
                                             </label>
                                             <span role="status" aria-label="本句文本對照狀態" aria-live="polite" title={subtitleReferenceStatus.text}

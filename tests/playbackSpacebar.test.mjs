@@ -4,12 +4,24 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const source = readFileSync(new URL('../' + file, import.meta.url), 'utf8');
-    const code = source.slice(source.indexOf('const createPlaybackShortcutHandler ='), source.indexOf('const SubtitlePractice ='));
+    const code = source.slice(source.indexOf('const restorePlaybackFocusAfterSubtitleCheckbox ='), source.indexOf('const SubtitlePractice ='));
     const create = vm.runInNewContext(code + '\ncreatePlaybackShortcutHandler');
     const event = (editor = null, extra = {}) => ({ key: ' ', code: 'Space', target: { closest: () => editor },
         preventDefault() { this.prevented = true; }, stopPropagation() { this.stopped = true; }, ...extra });
     const blank = { hasAttribute: name => name === 'data-subtitle-blank' };
     const editor = { hasAttribute: () => false };
+    test('subtitle checkbox change returns Space to the playback surface: ' + file, () => {
+        const restore = vm.runInNewContext(code + '\nrestorePlaybackFocusAfterSubtitleCheckbox');
+        let focused, toggles = 0;
+        const surface = { closest: () => null, focus(options) { assert.equal(options.preventScroll,true); focused = this; } };
+        const toolbar = { closest(selector) { assert.equal(selector,'[data-subtitle-playback-surface]'); return surface; } };
+        restore({target:{type:'button'},currentTarget:toolbar});assert.equal(focused,undefined);
+        restore({target:{type:'checkbox'},currentTarget:toolbar});assert.equal(focused,surface);
+        create(() => ({enabled:true,toggle(){toggles++;}}))(event(null,{target:focused}));
+        assert.equal(toggles,1);
+        assert.match(source,/data-subtitle-compact-controls[\s\S]{0,350}onChange=\{restorePlaybackFocusAfterSubtitleCheckbox\}/u);
+        assert.match(source,/<SubtitleFloatingPanel [^\n]+id="subtitle-study-notes"[^\n]+focusOnOpen=\{false\}/u);
+    });
     test('floating controls and inline correction buttons keep their keyboard actions: ' + file, () => {
         const handler = create(() => ({ enabled: true, toggle() { assert.fail('subtitle controls must retain Space'); } }));
         for(const attribute of ['data-subtitle-floating-panel','data-subtitle-compact-controls','data-subtitle-review-trigger']){
