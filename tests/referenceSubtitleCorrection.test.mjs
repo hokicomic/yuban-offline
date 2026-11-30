@@ -16,6 +16,42 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
     const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
+    test('short sentence suffixes can restore a missing first word on confirmation: ' + file, () => {
+        for (const [reference,raw,missing] of [
+            ['Bloggers are saturating the globe.', 'are saturating the globe.', 'Bloggers'],
+            ['Élodie arrive demain matin.', 'arrive demain matin.', 'Élodie'],
+            ['私は明日学校へ行きます。', '明日学校へ行きます。', '私は'],
+            ['الطلاب يذهبون إلى المدرسة.', 'يذهبون إلى المدرسة.', 'الطلاب'],
+        ]) {
+            const previous={text:'That was the introduction.',start:2,end:5};
+            const cue={text:raw,start:5,end:9};
+            const next={text:'Here is a new topic.',start:9,end:13};
+            const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+[previous.text,reference,next.text].join(' '));
+            const cues=[previous,cue,next];
+            assert.equal(api.groupSubtitlesByReferenceSentences(cues,index)[1],cue);
+            const projection=api.createSubtitleReferenceResolver(index).resolveWithNeighbours(cue,previous,next);
+            const suggestion=projection.boundaryOmissions?.[0];
+            assert.equal(suggestion?.text,missing,JSON.stringify(projection));
+            assert.equal(api.applySubtitleReferencePreference(projection).text,raw);
+            const action=new Set([suggestion.signature]);
+            assert.equal(api.applySubtitleReferencePreference(projection,null,action).text,raw);
+            const accepted=api.applySubtitleReferencePreference(projection,action);
+            assert.equal(accepted.text,reference);
+            assert.equal(accepted.ranges[0].text,reference.slice(0,-1));
+            assert.deepEqual(cue,{text:raw,start:5,end:9});
+        }
+    });
+    test('a short leading omission requires an unclaimed whole-word prefix and a unique complete ending: ' + file, () => {
+        const cue={text:'are saturating the globe.',start:5,end:9};
+        const previous={text:'Bloggers',start:2,end:5};
+        assert.equal(resolver('Bloggers are saturating the globe.').resolveWithNeighbours(cue,previous).boundaryOmissions?.length,0);
+        assert.equal(resolver('Bloggers are saturating the globe and the news cycle.').resolveWithNeighbours(cue).boundaryOmissions?.length,0);
+        const ambiguous=resolver('Bloggers are saturating the globe. Writers are saturating the globe.').resolveWithNeighbours(cue);
+        assert.equal(ambiguous.aligned,undefined);
+        assert.ok(!ambiguous.boundaryOmissions?.length);
+        const insideWord=resolver('Microbloggers are saturating the globe.').resolveWithNeighbours('bloggers are saturating the globe.');
+        assert.ok(!insideWord.boundaryOmissions?.length);
+    });
     test('aligned casing follows the reference while an independent omission awaits confirmation: ' + file, () => {
         const raw='The committee plans to return on December 16, the date of victory day in the country.';
         const reference=raw.replace('16,','16th,').replace('victory day','Victory Day');

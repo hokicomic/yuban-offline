@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.352 · verified-reference-sentence-merges";
+const APP_VERSION = "v5.353 · reference-leading-omissions";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8341,7 +8341,7 @@ const createSubtitleReferenceResolver = searchIndex => {
         if(distinct.size===1){const ranges=[...distinct.values()][0].ranges;return resolve(cue,{...options,sourceLine:ranges.at(-1).sourceLine,after:ranges});}
         return resolve(cue,options);
     };
-    const resolveWithNeighbours = (cue,previousCue,nextCue,options={}) => {
+    const resolveUsingNeighbours = (cue,previousCue,nextCue,options) => {
         const current=resolveFollowing(cue,previousCue,options);
         // Visiting the previous/next cue in the UI used to create this evidence
         // as a side effect. Verify the loaded neighbours now, without playback.
@@ -8368,6 +8368,39 @@ const createSubtitleReferenceResolver = searchIndex => {
         }
         return current;
     };
+    let wordSegmenter;
+    const resolveWithNeighbours = (cue,previousCue,nextCue,options={}) => {
+        const projection=resolveUsingNeighbours(cue,previousCue,nextCue,options);
+        if(!projection.aligned || !projection.trusted || projection.reviewDifferences?.length ||
+            projection.boundaryOmissions?.length || projection.ranges.length!==1 || typeof Intl.Segmenter!=='function')return projection;
+        const range=projection.ranges[0],line=lineTexts.get(range.sourceLine);
+        const raw=normalizeSubtitleUnicode(projection.raw);
+        if(!line || raw.key.length<8 || normalizeSubtitleUnicode(range.text).key!==raw.key)return projection;
+        const sentence=getUnicodeReferenceSentences(line).find(({index,text})=>
+            index<range.start && index+text.length>=range.end);
+        if(!sentence || !/^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(line.slice(range.end,sentence.index+sentence.text.length)))return projection;
+
+        // Confirm a short prefix only at a real word boundary in a complete
+        // sentence. The source span provides text, never new audio timing.
+        wordSegmenter ||= new Intl.Segmenter(undefined,{granularity:'word'});
+        const words=Array.from(wordSegmenter.segment(sentence.text)).filter(word=>word.isWordLike);
+        const missingCount=words.findIndex(word=>sentence.index+word.index===range.start);
+        if(missingCount<1 || missingCount>2 || words.length-missingCount<3)return projection;
+        const start=sentence.index+words[0].index;
+        const prefix=line.slice(start,range.start);
+        if(/[^\p{L}\p{M}\p{N}\p{Zs}\t\u200c\u200d]/u.test(prefix))return projection;
+        const previous=previousCue && resolve(previousCue,options);
+        if(previous?.ranges.some(span=>span.sourceLine===range.sourceLine && span.start<range.start && span.end>start))return projection;
+        if(previousCue && !previous?.aligned &&
+            normalizeSubtitleUnicode(typeof previousCue==='string'?previousCue:previousCue.text).key.endsWith(normalizeSubtitleUnicode(prefix).key))return projection;
+
+        const expandedRange={...range,start,text:line.slice(start,range.end)};
+        const at=raw.units[0].start,missingText=prefix.trim();
+        return {...projection,boundaryOmissions:[{
+            side:'leading',text:missingText,signature:JSON.stringify(['leading',expandedRange]),range:expandedRange,
+            referenceText:sentence.text.trim(),edit:{start:at,end:at,text:prefix,from:'',to:missingText,kind:'omission'}
+        }]};
+    };
     return { resolve, resolveFollowing, resolveWithNeighbours, tokenCount: tokens.length, hasHighlight };
 };
 const applySubtitleReferenceBoundaryAcceptance = (projection, accepted) => {
@@ -8391,6 +8424,7 @@ const applySubtitleReferenceBoundaryAcceptance = (projection, accepted) => {
     }
     const reviewDifferences=(projection.reviewDifferences || []).filter(item=>!accepted.has(item.signature));
     return { ...projection, text, changed: true, edits, ranges, trusted: reviewDifferences.length===0,
+        referenceText: additions.find(item=>item.referenceText)?.referenceText ?? projection.referenceText,
         acceptedBoundaryCount: additions.filter(item=>item.side!=='difference').length,
         acceptedReviewCount: additions.filter(item=>item.side==='difference').length, reviewDifferences,
         boundaryOmissions: (projection.boundaryOmissions || []).filter(item => !accepted.has(item.signature)) };
