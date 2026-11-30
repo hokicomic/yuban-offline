@@ -480,7 +480,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const second=setup(),empty=[];const blank={...props,reviewContext:{},onReviewRecord:(session,value)=>empty.push(value)};
         second.flush();type(fields(second(blank))[0],'?');assert.equal(empty[0].words[0].reason,'revealed-empty');
     });
-    test('blank-mode deletion marks support inspection while drafts, completion and original choices remain correct: ' + file, () => {
+    test('blank-mode deletion marks support inspection while drafts, completion and original choices remain correct: ' + file, async () => {
         const render=setup(),raw='We agree extra today.',text='We agree today.';
         const props={...base(),subtitle:{text:raw},text,correction:{raw,text,changed:true,edits:[{start:8,end:14,text:'',from:'extra',kind:'extra'}]}};
         let nodes=render(props),inputs=fields(nodes);
@@ -499,6 +499,11 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         type(inputs[1],'agree');nodes=render(props);inputs=fields(nodes);type(inputs[2],'today');nodes=render(props);
         assert.ok(fields(nodes).every(node=>node.props['data-subtitle-part-complete']));
         assert.ok(nodes.some(node=>node.props?.role==='status' && JSON.stringify(node.props.children).includes('本句完成')));
+        const completedCaption=nodes.find(node=>node.props?.className==='sr-only' && node.props.children===text);
+        const writes=[];
+        completedCaption.props.ref.current={ownerDocument:{defaultView:{navigator:{clipboard:{writeText:async value=>writes.push(value)}}}}};
+        await nodes.find(node=>node.props?.['aria-label']==='複製全句').props.onClick({preventDefault(){},stopPropagation(){}});
+        assert.deepEqual(writes,[text]);
         assert.ok(nodes.some(node=>node.props?.['data-subtitle-deletion-marker']),'completion does not remove the correction cue');
         const original=render({...props,text:raw,correction:null});
         assert.equal(fields(original).length,4);assert.ok(!original.some(node=>node.props?.['data-subtitle-deletion-marker']));

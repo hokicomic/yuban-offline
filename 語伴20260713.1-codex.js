@@ -914,7 +914,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.348 · timeline-playback-focus";
+const APP_VERSION = "v5.349 · completed-caption-copy";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11502,9 +11502,10 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
             setCopyNotice({ subtitle, message: copied ? '已複製' : '未能複製，已選取文字，可手動複製' });
         }
     };
+    const completedCaptionRef = useRef(null);
     const copySentence = async event => {
         event.preventDefault();event.stopPropagation();
-        const copied=await copySubtitlePracticeText(source,editorRef.current);
+        const copied=await copySubtitlePracticeText(source,blankMode?completedCaptionRef.current:editorRef.current);
         setCopyNotice({subtitle,message:copied?'已複製全句':'未能複製，請選取字幕後手動複製'});
     };
     const touchBlankTap = (event, token, part) => {
@@ -11651,6 +11652,12 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
             </span>
         );
     };
+    const copySentenceButton = subtitle && source.trim() && <button type="button" aria-label="複製全句" title="複製目前顯示的完整字幕"
+                        onPointerDown={event=>event.preventDefault()} onClick={copySentence}
+                        className="inline-flex align-middle ml-1 rounded p-1 select-none text-slate-500 hover:text-blue-600 hover:bg-blue-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
+                        style={{lineHeight:1}}>
+                        <Copy size={Math.max(16,Math.min(22,fontSize*0.65))} aria-hidden="true" />
+                    </button>;
     return (
         <div ref={textRef} aria-label="字幕文字" className="w-full font-bold text-gray-900 leading-snug whitespace-pre-wrap"
             style={{ fontSize: `${blankMode ? Math.max(16, fontSize) : fontSize}px` }}>
@@ -11662,6 +11669,10 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                             {token.parts.map((part, partIndex) => part.kind === 'literal' ? <span key={partIndex}>{part.text}</span> : renderBlank(token, part, partIndex))}
                         </span>
                     ))}
+                    {progress.done && copySentenceButton && <>
+                        <span ref={completedCaptionRef} className="sr-only" aria-hidden="true">{source}</span>
+                        {copySentenceButton}
+                    </>}
                 </div>
             ) : (
                 <p className="w-fit max-w-full mx-auto select-text cursor-text">
@@ -11669,12 +11680,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                         role={subtitle ? 'textbox' : undefined} aria-label="完整字幕文字" data-subtitle-reading="true" data-subtitle-composing="false" aria-multiline="true" aria-readonly="true" tabIndex={subtitle ? 0 : -1}
                         className="select-text outline-none" style={showCaptionRuby?{display:'none'}:undefined} />
                     {showCaptionRuby && <FuriganaView text={source} settings={furiganaSettings} referenceRanges={furiganaReferenceRanges} renderText={renderRubyCaptionText} />}
-                    {subtitle && source.trim() && <button type="button" aria-label="複製全句" title="複製目前顯示的完整字幕"
-                        onPointerDown={event=>event.preventDefault()} onClick={copySentence}
-                        className="inline-flex align-middle ml-1 rounded p-1 select-none text-slate-500 hover:text-blue-600 hover:bg-blue-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-blue-500"
-                        style={{lineHeight:1}}>
-                        <Copy size={Math.max(16,Math.min(22,fontSize*0.65))} aria-hidden="true" />
-                    </button>}
+                    {copySentenceButton}
                 </p>
             )}
             {copyNotice && copyNotice.subtitle === subtitle && <span role="status" aria-live="polite" className="block mt-1 text-xs text-blue-700">{copyNotice.message}</span>}
