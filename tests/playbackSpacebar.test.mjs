@@ -27,13 +27,13 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const held = event(blank, { repeat: true }); handler(held);
         assert.equal(toggles, 2); assert.equal(held.prevented, true);
     });
-    test('Space replays the current echo fragment every time and reads the latest mode: ' + file, () => {
-        let toggles = 0, repeats = 0;
-        const state = { enabled: true, echoMode: false, toggle: () => toggles++, replayEcho: () => repeats++ };
+    test('Space uses one playback toggle across both normal and echo modes: ' + file, () => {
+        let toggles = 0;
+        const state = { enabled: true, echoMode: false, toggle: () => toggles++ };
         const handler = create(() => state);
         handler(event()); state.echoMode = true;
         handler(event(blank)); handler(event(blank));
-        assert.equal(toggles, 1); assert.equal(repeats, 2);
+        assert.equal(toggles, 3);
     });
     test('Minus/slash use current previous/next controls and echo backward/forward actions: ' + file, () => {
         const calls = [];
@@ -111,12 +111,12 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     });
     test('Space remains a playback shortcut inside a partially typed phrase answer: ' + file, () => {
         let calls=0;
-        const handler=create(()=>({enabled:true,echoMode:true,replayEcho:()=>calls++}));
+        const handler=create(()=>({enabled:true,echoMode:true,toggle:()=>calls++}));
         const target={dataset:{subtitlePhraseAnswer:JSON.stringify(["He's been",'spin'])},value:"He's",closest:()=>blank};
         const keydown=event(blank,{type:'keydown',target});handler(keydown);
         assert.equal(calls,1);assert.equal(keydown.prevented,true);
         const before=event(blank,{type:'beforeinput',inputType:'insertText',data:' ',target});handler(before);
-        assert.equal(before.prevented,true);assert.equal(calls,1,'beforeinput does not replay twice');
+        assert.equal(before.prevented,true);assert.equal(calls,1,'beforeinput does not toggle twice');
     });
     test('idle IME blanks reserve Period and Space, active conversion keeps both keys: '+file,()=>{
         let echoes=0,plays=0;

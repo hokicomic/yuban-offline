@@ -123,7 +123,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     test('manual replay cancels gap lock and verifies A before playing: ' + file, () => {
         const { c, state, player } = setup();
         Object.assign(c, { trackLoadRef: { current: { active: false } }, mediaPlayRef: { current: { active: false } }, playerRef: { current: player }, isGapPausing: state.isGapPausingRef,
-            subtitles: state.subtitles, currentIndex: 0, playbackMode: 'sentence',
+            subtitles: state.subtitles, currentIndex: 0, playbackMode: 'sentence', echoModeRef: { current: false },
             isWaitingShadowRef: state.isWaitingShadowRef, currentRepeatRef: state.currentRepeatRef,
             getBufferedRange: state.getBufferedRange, setIsPlaying: state.setIsPlaying,
             setIsWaitingShadow() {}, setShadowCountdown() {}, setSeekNotice() {} });

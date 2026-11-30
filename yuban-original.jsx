@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.344 · stable-reference-sentence-boundaries";
+const APP_VERSION = "v5.345 · echo-space-pause-resume";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10405,10 +10405,8 @@ const createPlaybackShortcutHandler = getState => {
         }
         if (!beforeInput) handledKey = { key, at: Date.now() };
         if (key === '.') state.toggleEcho();
-        else if (space) {
-            if (state.echoMode) state.replayEcho();
-            else state.toggle();
-        } else if (state.echoMode) state.shiftEcho(key === '-' ? -1 : 1);
+        else if (space) state.toggle();
+        else if (state.echoMode) state.shiftEcho(key === '-' ? -1 : 1);
         else if (key === '-') state.previous();
         else state.next();
     };
@@ -14141,11 +14139,26 @@ export default function GeminiPlayer() {
             setIsPlaying(false);
             return;
         }
+        const echo = echoModeRef.current;
+        if (echo) {
+            const {start,end} = getEchoPlaybackRange();
+            const at = player.currentTime;
+            const ready = echoPhaseRef.current === 'ready';
+            if (!(end > start) || at < start - 0.025 || at >= end || (ready && at >= end - 0.025)) return;
+            if (ready) {
+                echoPhaseRef.current = 'listening';
+                setEchoPhase('listening');
+            }
+        }
         if (mediaPlayRef.current.recoverySource && mediaPlayRef.current.recoverySource === player.src) {
-            const target = Number.isFinite(mediaPlayRef.current.recoveryTarget)
+            const target = !echo && Number.isFinite(mediaPlayRef.current.recoveryTarget)
                 ? mediaPlayRef.current.recoveryTarget : Number(player.currentTime) || 0;
             cancelWorkerTimer();
             seekThenMaybePlay(target, true, null, { reload: true });
+            return;
+        }
+        if (echo) {
+            requestMediaPlay();
             return;
         }
         if(reviewPlaybackRef.current.enabled && !isEchoMode){
@@ -14184,7 +14197,6 @@ export default function GeminiPlayer() {
             blankMode: isSubtitleBlankMode,
             toggleEcho: () => { if (isEchoMode) stopEchoMode(); else startEchoMode(); },
             toggle: togglePlay,
-            replayEcho: () => playEchoRangeOnce(),
             previous: handlePreviousPlaybackControl,
             next: handleNextPlaybackControl,
             shiftEcho: direction => shiftEchoRange(direction)
@@ -25288,7 +25300,7 @@ ${userQ}`;
                                 </div>
                                 <div className="mt-2 flex items-center justify-center gap-2" data-subtitle-focus-restore>
                                     <button type="button" onClick={() => shiftEchoRange(-1)} aria-keyshortcuts="-" className="px-3 py-1 rounded-full border border-orange-300 bg-white text-orange-700 text-xs font-bold disabled:opacity-40" title="往前一段：新 B＝原 A，區段時長不變">向後</button>
-                                    <button type="button" onClick={() => playEchoRangeOnce()} title="重聽目前片段（空白鍵）" aria-keyshortcuts="Space" className="px-3 py-1 rounded-full bg-orange-600 text-white text-xs font-bold hover:bg-orange-700">重聽一次</button>
+                                    <button type="button" onClick={() => playEchoRangeOnce()} title="從 A 點重聽目前片段" className="px-3 py-1 rounded-full bg-orange-600 text-white text-xs font-bold hover:bg-orange-700">重聽一次</button>
                                     <button type="button" onClick={() => shiftEchoRange(1)} aria-keyshortcuts="/" className="px-3 py-1 rounded-full border border-orange-300 bg-white text-orange-700 text-xs font-bold disabled:opacity-40" title="往後一段：新 A＝原 B；B 已超過原終點時結束回音法">向前</button>
                                 </div>
                             </div>

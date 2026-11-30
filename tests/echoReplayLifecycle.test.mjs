@@ -4,6 +4,27 @@ import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
 for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const source=readFileSync(new URL('../'+file,import.meta.url),'utf8');
+ test('echo playback toggles in place near B and stops there until explicitly replayed: '+file,()=>{
+  const positions=[],seeks=[],effects=[];
+  const player={paused:false,seeking:false,currentTime:14.8,pause(){this.paused=true;},
+   addEventListener(_name,listener){this.tick=listener;},removeEventListener(){}};
+  const c={playerRef:{current:player},isEchoMode:true,echoModeRef:{current:true},echoPhaseRef:{current:'listening'},
+   trackLoadRef:{current:{active:false}},mediaPlayRef:{current:{active:false}},mediaSeekRef:{current:{active:false}},
+   cancelWorkerTimer(){},getEchoPlaybackRange:()=>({start:10,end:15}),
+   setEchoPhase(){},setEchoNotice(){},setIsPlaying(){},setCurrentTime(){},
+   useEffect:fn=>effects.push(fn),
+   requestMediaPlay(){positions.push(player.currentTime);player.paused=false;},
+   seekThenMaybePlay:target=>seeks.push(target)};
+  const marker="    useEffect(() => {\n        const player = playerRef.current;\n        if (!isEchoMode";
+  const effect=source.slice(source.indexOf(marker),source.indexOf('    const requestMediaPlay ='));
+  const toggle=source.slice(source.indexOf('    const togglePlay ='),source.indexOf('    // --- WORKER INTEGRATION ---'));
+  const run=vm.runInNewContext(effect+toggle+'\ntogglePlay',c);effects[0]();
+  run();assert.equal(player.paused,true);assert.equal(player.currentTime,14.8);
+  run();assert.equal(player.paused,false);assert.deepEqual(positions,[14.8]);assert.deepEqual(seeks,[]);
+  player.currentTime=14.99;player.tick();
+  assert.equal(player.paused,true);assert.equal(c.echoPhaseRef.current,'ready');
+  run();assert.deepEqual(positions,[14.8]);assert.deepEqual(seeks,[]);
+ });
  test('three consecutive echo replays seek only to A and ignore paused or old-position events: '+file,()=>{
   const handlers=new Map(),assignments=[],plays=[],timers=new Map();let timerId=0;
   const player={src:'blob:audio',readyState:4,paused:true,seeking:false,actual:10.08,
