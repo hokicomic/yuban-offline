@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.353 · reference-leading-omissions";
+const APP_VERSION = "v5.354 · anchored-subtitle-openings";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8368,37 +8368,67 @@ const createSubtitleReferenceResolver = searchIndex => {
         }
         return current;
     };
-    let wordSegmenter;
+    let wordSegmenter, previousSourceLines;
     const resolveWithNeighbours = (cue,previousCue,nextCue,options={}) => {
         const projection=resolveUsingNeighbours(cue,previousCue,nextCue,options);
         if(!projection.aligned || !projection.trusted || projection.reviewDifferences?.length ||
-            projection.boundaryOmissions?.length || projection.ranges.length!==1 || typeof Intl.Segmenter!=='function')return projection;
+            projection.ranges.length!==1 || typeof Intl.Segmenter!=='function')return projection;
         const range=projection.ranges[0],line=lineTexts.get(range.sourceLine);
+        let previous;
+        const previousOwnsPrefix = (start,prefix) => {
+            if(!previousCue)return false;
+            previous ||= resolve(previousCue,options);
+            return previous.ranges.some(span=>span.sourceLine===range.sourceLine && span.start<range.start && span.end>start) ||
+                (!previous.trusted && normalizeSubtitleUnicode(typeof previousCue==='string'?previousCue:previousCue.text).key.endsWith(normalizeSubtitleUnicode(prefix).key));
+        };
+        const leading=projection.boundaryOmissions?.find(item=>item.side==='leading');
+        if(leading)return previousOwnsPrefix(leading.range.start,leading.text)
+            ? {...projection,boundaryOmissions:projection.boundaryOmissions.filter(item=>item!==leading)}
+            : projection;
         const raw=normalizeSubtitleUnicode(projection.raw);
-        if(!line || raw.key.length<8 || normalizeSubtitleUnicode(range.text).key!==raw.key)return projection;
+        // Exact word mapping already verifies formatting differences such as
+        // spaces in initials and an em dash where the caption has a comma.
+        const exactWords=projection.alignmentMethod==='word_mapping' && projection.cost===0;
+        if(!line || raw.key.length<8 || (!exactWords && normalizeSubtitleUnicode(range.text).key!==raw.key))return projection;
         const sentence=getUnicodeReferenceSentences(line).find(({index,text})=>
             index<range.start && index+text.length>=range.end);
-        if(!sentence || !/^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(line.slice(range.end,sentence.index+sentence.text.length)))return projection;
+        if(!sentence)return projection;
 
-        // Confirm a short prefix only at a real word boundary in a complete
-        // sentence. The source span provides text, never new audio timing.
+        // Suggest a prefix only at a real word boundary. For a fragment, the
+        // previous cue must anchor the start of the reference sentence.
         wordSegmenter ||= new Intl.Segmenter(undefined,{granularity:'word'});
         const words=Array.from(wordSegmenter.segment(sentence.text)).filter(word=>word.isWordLike);
         const missingCount=words.findIndex(word=>sentence.index+word.index===range.start);
-        if(missingCount<1 || missingCount>2 || words.length-missingCount<3)return projection;
+        if(missingCount<1 || missingCount>2 ||
+            words.filter(word=>word.index>=range.start-sentence.index && word.index+word.segment.length<=range.end-sentence.index).length<3)return projection;
         const start=sentence.index+words[0].index;
         const prefix=line.slice(start,range.start);
         if(/[^\p{L}\p{M}\p{N}\p{Zs}\t\u200c\u200d]/u.test(prefix))return projection;
-        const previous=previousCue && resolve(previousCue,options);
-        if(previous?.ranges.some(span=>span.sourceLine===range.sourceLine && span.start<range.start && span.end>start))return projection;
-        if(previousCue && !previous?.aligned &&
-            normalizeSubtitleUnicode(typeof previousCue==='string'?previousCue:previousCue.text).key.endsWith(normalizeSubtitleUnicode(prefix).key))return projection;
+        if(previousOwnsPrefix(start,prefix))return projection;
+        const sentenceEnding=/^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u;
+        if(!sentenceEnding.test(line.slice(range.end,sentence.index+sentence.text.length))) {
+            const before=previous?.trusted && previous.ranges.at(-1);
+            if(!before)return projection;
+            const endsBeforeSentence=/^\p{Sentence_Terminal}+[\s\p{Pe}\p{Pf}"']*$/u;
+            if(before.sourceLine===range.sourceLine) {
+                if(before.end>sentence.index || !endsBeforeSentence.test(line.slice(before.end,sentence.index)))return projection;
+            } else {
+                if(!previousSourceLines) {
+                    const sources=[...lineTexts.keys()];
+                    previousSourceLines=new Map(sources.slice(1).map((source,i)=>[source,sources[i]]));
+                }
+                if(previousSourceLines.get(range.sourceLine)!==before.sourceLine ||
+                    line.slice(0,sentence.index).trim() ||
+                    !endsBeforeSentence.test(lineTexts.get(before.sourceLine).slice(before.end)))return projection;
+            }
+        }
 
         const expandedRange={...range,start,text:line.slice(start,range.end)};
         const at=raw.units[0].start,missingText=prefix.trim();
-        return {...projection,boundaryOmissions:[{
+        return {...projection,boundaryOmissions:[...(projection.boundaryOmissions || []),{
             side:'leading',text:missingText,signature:JSON.stringify(['leading',expandedRange]),range:expandedRange,
-            referenceText:sentence.text.trim(),edit:{start:at,end:at,text:prefix,from:'',to:missingText,kind:'omission'}
+            referenceText:getSubtitleReferenceSentenceText([expandedRange],lineTexts),
+            edit:{start:at,end:at,text:prefix,from:'',to:missingText,kind:'omission'}
         }]};
     };
     return { resolve, resolveFollowing, resolveWithNeighbours, tokenCount: tokens.length, hasHighlight };

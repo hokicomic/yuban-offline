@@ -52,6 +52,33 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const insideWord=resolver('Microbloggers are saturating the globe.').resolveWithNeighbours('bloggers are saturating the globe.');
         assert.ok(!insideWord.boundaryOmissions?.length);
     });
+    test('an aligned previous sentence lets a partial cue expose its missing opening: ' + file, () => {
+        for (const [previousText,reference,raw,missing] of [
+            ["But I do know they won’t make writing twice as good.", 'That will still require plain old hard thinking—what E. B. White practiced with the old tools of the English language.', 'will still require plain old hard thinking, what E.B.', 'That'],
+            ['ここから説明します。', '私は明日学校へ行く予定です。その後で図書館へ行きます。', '明日学校へ行く予定', '私は'],
+            ['انتهت المقدمة.', 'الطلاب يذهبون إلى المدرسة في الصباح الباكر.', 'يذهبون إلى المدرسة', 'الطلاب'],
+        ]) {
+            const previous={text:previousText,start:2,end:5};
+            const cue={text:raw,start:5,end:9};
+            for(const separator of [' ','\n\n']){
+                const engine=resolver(previousText+separator+reference);
+                const projection=engine.resolveWithNeighbours(cue,previous);
+                const suggestion=projection.boundaryOmissions?.find(item=>item.side==='leading');
+                assert.equal(suggestion?.text,missing,JSON.stringify(projection));
+                assert.ok(!api.applySubtitleReferencePreference(projection).text.startsWith(missing));
+                const accepted=api.applySubtitleReferencePreference(projection,new Set([suggestion.signature]));
+                assert.equal(accepted.acceptedBoundaryCount,1);
+                assert.equal(accepted.boundaryOmissions?.some(item=>item.side==='leading'),false);
+                assert.ok(accepted.text.startsWith(missing));
+                assert.ok(!accepted.referenceText.includes(reference.slice(-9)),'do not fill the unspoken end of the sentence');
+                assert.equal(accepted.ranges[0].end,projection.ranges[0].end);
+                assert.deepEqual(cue,{text:raw,start:5,end:9});
+                if(separator===' ')assert.ok(!engine.resolveWithNeighbours(cue).boundaryOmissions?.some(item=>item.side==='leading'));
+                const spokenPrefix={...previous,text:previous.text+' '+missing};
+                assert.ok(!engine.resolveWithNeighbours(cue,spokenPrefix).boundaryOmissions?.some(item=>item.text===missing));
+            }
+        }
+    });
     test('aligned casing follows the reference while an independent omission awaits confirmation: ' + file, () => {
         const raw='The committee plans to return on December 16, the date of victory day in the country.';
         const reference=raw.replace('16,','16th,').replace('victory day','Victory Day');
