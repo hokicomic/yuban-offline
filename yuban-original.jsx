@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.356 · clipped-sentence-playback";
+const APP_VERSION = "v5.357 · preserve-first-sentence-audio";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -12516,7 +12516,11 @@ export default function GeminiPlayer() {
             : carriesNextStart ? previous.start - Number(previous.sub.start) : 0;
         const originalStart = Math.max(0, Number(sub.start) || 0);
         const end = Math.max(originalStart, Number(sub.end) || 0);
-        return fitSentenceSelection(sub, originalStart + offset, end - originalStart);
+        // Initial file playback includes the audio before the first LRC tag.
+        // Keep a nearby opening on replay, while respecting shorter buffers.
+        const openingLead = Math.min(3, sentenceTimelineBuffers.before);
+        const start = index === 0 && originalStart <= openingLead ? 0 : originalStart;
+        return fitSentenceSelection(sub, start + offset, end - start);
     };
 
     useEffect(() => {
@@ -14573,7 +14577,7 @@ export default function GeminiPlayer() {
             playbackMode,
             worker: workerRef.current
         };
-    }, [isPlaying, subtitles, currentIndex, isShadowing, isEchoMode, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, isSmartMode, playbackMode]);
+    }, [isPlaying, subtitles, currentIndex, isShadowing, isEchoMode, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, isSmartMode, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
 
     // Re-implement the `onmessage` logic with correct Ref usage:
     useEffect(() => {

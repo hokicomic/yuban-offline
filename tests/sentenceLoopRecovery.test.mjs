@@ -72,6 +72,35 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(timers.length, 0);
         }
     });
+    test('the first sentence loops from the file opening when its LRC starts within the front buffer: ' + file, () => {
+        const {c, player, state, send, located} = setup();
+        const first = {start: 0.4, end: 3, text: 'Introduction'};
+        const next = {start: 3, end: 6, text: 'Next sentence'};
+        state.subtitles = [first, next];
+        Object.assign(c, {
+            useRef: current => ({current}), useState: initial => [initial, () => {}], useEffect: effect => effect(),
+            subtitles: state.subtitles, currentIndex: 0, currentTrackIndex: 0,
+            playbackMode: 'sentence', duration: 10, echoModeRef: {current: false},
+            sentenceTimelineBuffers: {before: 3, after: 3}
+        });
+        const rangeCode = source.slice(source.indexOf('    const sentenceTimelineRef ='), source.indexOf('    const clearSurvivalPauseTimer ='));
+        const api = vm.runInNewContext(rangeCode + '\n({getBufferedRange, sentenceRangeRef, sentenceTimelineRef, adjustSentenceMarker})', c);
+        state.getBufferedRange = api.getBufferedRange;
+        for (let cycle = 0; cycle < 3; cycle++) {
+            player.time = 3;
+            send('TICK');
+            assert.equal(c.mediaSeekRef.current.target, 0);
+            located();
+        }
+        assert.equal(api.getBufferedRange(first).end, 3);
+        assert.equal(api.getBufferedRange(next).start, 3);
+        assert.equal(first.start, 0.4, 'default playback must not alter subtitle timestamps');
+        api.sentenceTimelineRef.current = {getBoundingClientRect: () => ({left: 0, width: 86})};
+        api.adjustSentenceMarker('A', {clientX: 30});
+        player.time = api.getBufferedRange(first).end;
+        send('TICK');
+        assert.ok(Math.abs(c.mediaSeekRef.current.target - 0.4) < 1e-9, 'a user-adjusted A takes priority');
+    });
     test('EOF directly restarts the selected sentence even after native pause: ' + file, () => {
         const { player, state, send, timers, c } = setup();
         player.ended = true; player.paused = true; state.isPlaying = false;
