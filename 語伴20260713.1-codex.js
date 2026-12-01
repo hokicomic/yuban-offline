@@ -917,7 +917,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.357 · preserve-first-sentence-audio";
+const APP_VERSION = "v5.358 · preserve-cue-spanning-sentences";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8203,14 +8203,14 @@ const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) =>
 };
 
 // Keep an existing merge only when it uses whole original cues, with the
-// same text and endpoints, and the reference confirms one full sentence.
+// same text and endpoints, and the reference confirms the sentence boundaries.
 // Punctuation missing from the LRC must not erase known cue boundaries.
 const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
     if (cues === baseSegments || !baseSegments?.length) return cues;
     const byStart = new Map(baseSegments.map(segment => [segment.start, segment]));
     const compact = text => text.replace(/\s+/gu, '');
     let resolver, lines;
-    const isReferenceSentence = (segment, previous, next) => {
+    const coversReferenceSentences = (segment, sourceCues, previous, next) => {
         resolver ||= createSubtitleReferenceResolver(index);
         const {aligned, ranges, boundaryOmissions} = resolver.resolveWithNeighbours(segment,previous,next);
         if (!aligned || !ranges?.length) return false;
@@ -8223,15 +8223,40 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
         // Check both boundaries in the surrounding source. A matched fragment
         // can end with a period in someone's initials. A confirmed source
         // location for a missing opening permits grouping without inserting it.
-        let source='',end=last.end;
-        for(let line=first.sourceLine;line<last.sourceLine;line++)source+=lines.get(line)+' ';
-        end+=source.length;
-        source+=lines.get(last.sourceLine);
+        let source='';
+        const offsets=new Map();
+        for(let line=first.sourceLine;line<=last.sourceLine;line++){
+            offsets.set(line,source.length);
+            source+=lines.get(line)+(line<last.sourceLine?' ':'');
+        }
+        const end=offsets.get(last.sourceLine)+last.end;
         if(lines.has(last.sourceLine+1))source+=' '+lines.get(last.sourceLine+1);
-        return getUnicodeReferenceSentences(source).some(({index,text})=>
-            index + text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length === first.start &&
-            end>=first.start && end<index+text.length &&
+        const sentences=getUnicodeReferenceSentences(source);
+        const contentStart=({index,text})=>index+text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length;
+        const firstSentence=sentences.findIndex(sentence=>contentStart(sentence)===first.start);
+        const lastSentence=sentences.findIndex(({index,text})=>end>=index && end<index+text.length &&
             /^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(source.slice(end,index+text.length)));
+        if(firstSentence<0 || lastSentence<firstSentence)return false;
+        if(firstSentence===lastSentence)return true;
+
+        // A sentence boundary inside a timed cue has no observed timestamp.
+        // Retain a prior merge only when every internal boundary crosses a
+        // verified cue. A boundary between cues can still be played separately.
+        const cueSpans=sourceCues.flatMap(cue=>{
+            const match=resolver.resolve(cue,{sourceLine:first.sourceLine});
+            if(!match.aligned || !match.trusted)return [];
+            const matchedText=match.ranges.map(range=>range.text).join(' ');
+            if(!(match.alignmentMethod==='word_mapping' && match.cost===0) &&
+                normalizeSubtitleUnicode(cue.text).key!==normalizeSubtitleUnicode(matchedText).key)return [];
+            const from=match.ranges[0],to=match.ranges.at(-1);
+            const start=offsets.get(from.sourceLine)+from.start;
+            const stop=offsets.get(to.sourceLine)+to.end;
+            return start>=first.start && stop<=end ? [{start,stop}] : [];
+        });
+        return sentences.slice(firstSentence+1,lastSentence+1).every(sentence=>{
+            const boundary=contentStart(sentence);
+            return cueSpans.some(({start,stop})=>start<boundary && boundary<stop);
+        });
     };
     const result = [];
     let changed = false;
@@ -8249,7 +8274,7 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
         }
         const sourceCues = last>i && cues[last].end===segment.end ? cues.slice(i,last+1) : [];
         if (sourceCues.length && sourceCues.map(cue=>compact(cue.text)).join('')===compact(segment.text) &&
-            isReferenceSentence(segment,cues[i-1],cues[last+1])) {
+            coversReferenceSentences(segment,sourceCues,cues[i-1],cues[last+1])) {
             result.push({...first,end:segment.end,text:segment.text,sourceCues});
             i=last;
             changed=true;

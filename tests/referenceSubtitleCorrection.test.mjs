@@ -14,7 +14,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const marker = source.split('\n').find(line => line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
     const sentenceHelpers = source.slice(source.indexOf('const isAbbreviation ='), source.indexOf('const extractJsonObjectFromText ='));
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
-    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
+    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
     test('short sentence suffixes can restore a missing first word on confirmation: ' + file, () => {
         for (const [reference,raw,missing] of [
@@ -124,6 +124,30 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(result[1].text,base.text);
             assert.equal(result[1].start,base.start);
             assert.equal(result[1].end,base.end);
+        }
+    });
+    test('complete-sentence mode preserves complete text when the sentence boundary falls inside a timed cue: ' + file, () => {
+        for(const [language,fragments,reference] of [
+            ['en',['The next morning her eyes snap open as usual, and thus begins a new day no use',
+                'lying around feeling sorry for herself a whole 24 hours is here to be seized in a',
+                'chokehold.'],
+                'The next morning, her eyes snap open as usual, and thus begins a new day. No use lying around feeling sorry for herself; a whole twenty-four hours is here to be seized in a chokehold.'],
+            ['ja',['彼女は朝早く起きました今日は','学校へ行きます。'],'彼女は朝早く起きました。今日は学校へ行きます。'],
+            ['ar',['استيقظت في الصباح الباكر ثم','ذهبت إلى المدرسة.'],'استيقظت في الصباح الباكر. ثم ذهبت إلى المدرسة.'],
+        ]) {
+            const cues=fragments.map((text,i)=>({start:2+3*i,end:5+3*i,text}));
+            const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+reference);
+            for(const mode of ['covered','cue-merged']){
+                const base=api.generateSmartSubtitles(cues,0,3,3,language,mode);
+                assert.equal(base.length,1);
+                const grouped=api.groupSubtitlesByReferenceSentences(cues,index,base);
+                assert.equal(grouped.length,1,reference);
+                assert.equal(grouped[0].start,base[0].start);
+                assert.equal(grouped[0].end,base[0].end);
+                assert.deepEqual(Array.from(grouped[0].sourceCues),cues);
+                const projection=api.createSubtitleReferenceResolver(index).resolveWithNeighbours(grouped[0]);
+                assert.equal(api.applySubtitleReferencePreference(projection).text,reference);
+            }
         }
     });
     test('aligned casing follows the reference while an independent omission awaits confirmation: ' + file, () => {
