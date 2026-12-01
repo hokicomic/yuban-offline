@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.354 · anchored-subtitle-openings";
+const APP_VERSION = "v5.355 · preserve-aligned-sentence-timing";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7328,17 +7328,26 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
     let resolver, lines;
     const isReferenceSentence = (segment, previous, next) => {
         resolver ||= createSubtitleReferenceResolver(index);
-        const {aligned, ranges, referenceText} = resolver.resolveWithNeighbours(segment,previous,next);
-        if (!aligned || !ranges?.length || !referenceText) return false;
+        const {aligned, ranges, boundaryOmissions} = resolver.resolveWithNeighbours(segment,previous,next);
+        if (!aligned || !ranges?.length) return false;
         // A paragraph break can also separate an unpunctuated heading from
         // the first spoken sentence. Normalized alignment alone loses it.
         if (ranges.some((range,i)=>i && range.sourceLine>ranges[i-1].sourceLine+1)) return false;
-        const sentences = getUnicodeReferenceSentences(referenceText.trim());
-        if (sentences.length!==1 || !/\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(sentences[0].text)) return false;
         lines ||= new Map(index.entries.map(entry=>[entry.sourceLine,entry.raw]));
-        const first = ranges[0];
-        return getUnicodeReferenceSentences(lines.get(first.sourceLine) || '').some(({index,text})=>
-            index + text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length === first.start);
+        const first = boundaryOmissions?.find(item=>item.side==='leading')?.range || ranges[0];
+        const last = ranges.at(-1);
+        // Check both boundaries in the surrounding source. A matched fragment
+        // can end with a period in someone's initials. A confirmed source
+        // location for a missing opening permits grouping without inserting it.
+        let source='',end=last.end;
+        for(let line=first.sourceLine;line<last.sourceLine;line++)source+=lines.get(line)+' ';
+        end+=source.length;
+        source+=lines.get(last.sourceLine);
+        if(lines.has(last.sourceLine+1))source+=' '+lines.get(last.sourceLine+1);
+        return getUnicodeReferenceSentences(source).some(({index,text})=>
+            index + text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length === first.start &&
+            end>=first.start && end<index+text.length &&
+            /^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(source.slice(end,index+text.length)));
     };
     const result = [];
     let changed = false;

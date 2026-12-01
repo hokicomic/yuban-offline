@@ -79,6 +79,53 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             }
         }
     });
+    test('complete-sentence mode keeps an existing span across initials when only the opening word is missing: ' + file, () => {
+        const previous={text:"But I do know they won't make writing twice as good.",start:0,end:8};
+        const opening={text:'will still require plain old hard thinking, what E.B.',start:8,end:14};
+        const ending={text:'White was doing in his boat house, and the plain old tools of the English language.',start:14,end:21};
+        const base={...opening,end:ending.end,text:opening.text+' '+ending.text};
+        const reference='That will still require plain old hard thinking—what E. B. White was doing in his boathouse—and the plain old tools of the English language.';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+previous.text+' '+reference);
+        const grouped=api.groupSubtitlesByReferenceSentences([previous,opening,ending],index,[previous,base]);
+        assert.equal(grouped.length,2);
+        assert.equal(grouped[1].text,base.text);
+        assert.equal(grouped[1].start,8);
+        assert.equal(grouped[1].end,21);
+        const engine=api.createSubtitleReferenceResolver(index);
+        for(const cue of [base,grouped[1]]){
+            const projection=engine.resolveWithNeighbours(cue,previous);
+            const omission=projection.boundaryOmissions.find(item=>item.side==='leading');
+            assert.equal(omission?.text,'That');
+            const corrected=api.applyCompleteSentenceReferencePreference(projection,cue,new Set([omission.signature]));
+            assert.equal(corrected.text,reference.replace('boathouse','boat house'));
+        }
+        const separated=[previous,opening,{...ending,start:16}];
+        assert.equal(api.groupSubtitlesByReferenceSentences(separated,index,[previous,base]).length,3);
+        const partialOpening={...opening,text:'That will still require plain old hard thinking,'};
+        const initials={...ending,text:'what E.B.',end:16};
+        const partial=[previous,partialOpening,initials];
+        const mergedPartial={...partialOpening,end:16,text:partialOpening.text+' '+initials.text};
+        assert.equal(api.groupSubtitlesByReferenceSentences(partial,index,[previous,mergedPartial]),partial,
+            'a period in initials inside the source sentence does not authorize a new span');
+    });
+    test('existing multilingual merges can keep their timing when a leading omission is verified: ' + file, () => {
+        for (const [intro,opening,ending,missing] of [
+            ['ここから説明します。','明日学校へ行く予定なので','朝早く起きます。','私は'],
+            ['انتهت المقدمة.','يذهبون إلى المدرسة','في الصباح الباكر.','الطلاب '],
+        ]) {
+            const separator=missing.endsWith(' ')?' ':'';
+            const previous={text:intro,start:0,end:4};
+            const first={text:opening,start:4,end:8};
+            const last={text:ending,start:8,end:12};
+            const base={...first,end:last.end,text:opening+separator+ending};
+            const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+intro+' '+missing+base.text);
+            const result=api.groupSubtitlesByReferenceSentences([previous,first,last],index,[previous,base]);
+            assert.equal(result.length,2);
+            assert.equal(result[1].text,base.text);
+            assert.equal(result[1].start,base.start);
+            assert.equal(result[1].end,base.end);
+        }
+    });
     test('aligned casing follows the reference while an independent omission awaits confirmation: ' + file, () => {
         const raw='The committee plans to return on December 16, the date of victory day in the country.';
         const reference=raw.replace('16,','16th,').replace('victory day','Victory Day');
