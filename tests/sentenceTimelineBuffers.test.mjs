@@ -21,7 +21,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const effects = [];
         const sub = { start: 10, end: 15 };
         const next = { start: 25, end: 30 };
-        const c = { useRef: current => ({ current }), useState: initial => [initial, () => {}],
+        const c = { rawSubtitles: [], useRef: current => ({ current }), useState: initial => [initial, () => {}],
             useEffect: effect => effects.push(effect), subtitles: [sub, next], currentIndex: 0,
             currentTrackIndex: 0, playbackMode: 'sentence', duration: 100,
             sentenceTimelineBuffers: { before: 10, after: 8 }, echoModeRef: { current: false } };
@@ -53,7 +53,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             [{ start: 0, end: 3 }, 'A', [-1,2], [0,2]],
             [{ start: 7, end: 10 }, 'B', [8,11], [8,10]]
         ]) {
-            const c = { useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
+            const c = { rawSubtitles: [], useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
                 subtitles: [sub], currentIndex: 0, currentTrackIndex: 0, echoModeRef: { current: false },
                 playbackMode: 'sentence', duration: 10, sentenceTimelineBuffers: { before: 3, after: 3 } };
             const bounds = vm.runInNewContext(code + '\n({railStart:sentenceTimelineStart,getBufferedRange,adjustSentenceMarker,sentenceRangeRef,sentenceTimelineRef})', c);
@@ -72,7 +72,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     });
     test('unlinked markers can extend over both file boundaries: ' + file, () => {
         const sub={ start: 0, end: 3 };
-        const c={useRef: current=>({current}),useState: initial=>[initial===true?false:initial,()=>{}],useEffect(){},
+        const c={rawSubtitles: [],useRef: current=>({current}),useState: initial=>[initial===true?false:initial,()=>{}],useEffect(){},
             subtitles:[sub],currentIndex:0,currentTrackIndex:0,echoModeRef:{current:false},playbackMode:'sentence',
             duration:3,sentenceTimelineBuffers:{before:3,after:3}};
         const code=source.slice(source.indexOf('    const sentenceTimelineRef ='),source.indexOf('    const clearSurvivalPauseTimer ='));

@@ -79,7 +79,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         state.subtitles = [first, next];
         Object.assign(c, {
             useRef: current => ({current}), useState: initial => [initial, () => {}], useEffect: effect => effect(),
-            subtitles: state.subtitles, currentIndex: 0, currentTrackIndex: 0,
+            subtitles: state.subtitles, rawSubtitles: [], currentIndex: 0, currentTrackIndex: 0,
             playbackMode: 'sentence', duration: 10, echoModeRef: {current: false},
             sentenceTimelineBuffers: {before: 3, after: 3}
         });
@@ -132,6 +132,52 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.equal(c.mediaSeekRef.current.target, 10, 'the next shadow cycle replays this sentence without changing its index');
         assert.equal(state.currentRepeatRef.current, 0);
     });
+    test('the final shadow sentence completes every replay before advancing the whole playlist: ' + file, () => {
+        for (const mediaEnd of [15, 18]) {
+            const { c, state, player, send, located, timers } = setup();
+            const loads = [];
+            state.loopMode = 'all';
+            state.isShadowing = true;
+            state.shadowRepeatCount = 3;
+            player.duration = mediaEnd;
+            if (mediaEnd === 15) state.subtitles.push({start:15.1,end:20,text:'Unplayable subtitle'});
+            const playlist = [{}, {}, {}, {}];
+            Object.assign(c,{loopModeRef:{current:'all'}, echoModeRef:{current:false}, markAllSubtitlesWatched(){},
+                trackLoadRef:{current:{active:false}}, playlistRef:{current:playlist},
+                currentTrackIndexRef:{current:mediaEnd===15?1:2}, playlistLoopModeRef:{current:'all'},
+                autoplayOnLoadRef:{current:false}, setIsPlaying:state.setIsPlaying,
+                loadTrack(index){loads.push(index); c.trackLoadRef.current.active=true;}});
+            const handler = source.slice(source.indexOf('    const handlePlaylistEnd ='),source.indexOf('    // Resume through the same verified seek'));
+            c.handlePlaylistEnd = vm.runInNewContext(handler+'\nhandlePlaylistEnd',c);
+            state.handlePlaylistEnd=c.handlePlaylistEnd;
+            const body=source.match(/onEnded=\{\(\) => \{([\s\S]*?)\}\} \/>/)[1];
+            const ended=vm.runInNewContext('() => {'+body+'}',c);
+            for(let cycle=0;cycle<3;cycle++){
+                player.time=15;
+                if(mediaEnd===15){
+                    player.ended=true;
+                    player.paused=true;
+                    state.isPlaying=false;
+                    ended();
+                    ended();
+                } else send('TICK');
+                assert.equal(timers.length,cycle+1,'a native EOF and heartbeats cannot count the same completion twice');
+                assert.deepEqual(loads,[]);
+                send('TIMER_DONE');
+                if(cycle<2){
+                    assert.equal(state.currentRepeatRef.current,cycle+1);
+                    assert.equal(c.mediaSeekRef.current.target,10);
+                    located();
+                    player.ended=false;
+                }
+            }
+            assert.deepEqual(loads,[mediaEnd===15?2:3]);
+            assert.equal(c.autoplayOnLoadRef.current,true);
+            assert.equal(state.currentRepeatRef.current,0);
+            send('TIMER_DONE');
+            assert.equal(loads.length,1);
+        }
+    });
     test('native ended dispatches a sentence tick or advances the continuous playlist: ' + file, () => {
         const { c, state, player, timers } = setup();
         let transitions = 0;
@@ -155,7 +201,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     test('manual replay cancels gap lock and verifies A before playing: ' + file, () => {
         const { c, state, player } = setup();
         Object.assign(c, { trackLoadRef: { current: { active: false } }, mediaPlayRef: { current: { active: false } }, playerRef: { current: player }, isGapPausing: state.isGapPausingRef,
-            subtitles: state.subtitles, currentIndex: 0, playbackMode: 'sentence', echoModeRef: { current: false },
+            subtitles: state.subtitles, rawSubtitles: [], currentIndex: 0, playbackMode: 'sentence', echoModeRef: { current: false },
             isWaitingShadowRef: state.isWaitingShadowRef, currentRepeatRef: state.currentRepeatRef,
             getBufferedRange: state.getBufferedRange, setIsPlaying: state.setIsPlaying,
             setIsWaitingShadow() {}, setShadowCountdown() {}, setSeekNotice() {} });

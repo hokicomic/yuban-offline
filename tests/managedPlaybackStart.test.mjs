@@ -148,7 +148,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             tailMarkedRef: { current: false }, isWaitingShadowRef: { current: false },
             autoplayOnLoadRef: { current: false },
             cancelWorkerTimer() {}, setIsPlaying() {}, setMediaError() {}, setSeekNotice() {}, setMediaSeekMode() {}, setMediaIndexStorage() {}, mediaIndexExportRef: { current: null },
-            setWatchedSegments() {}, setCurrentTime() {}, setCurrentTrackIndex() {},
+            setWatchedSegments() {}, setCurrentTime() {}, setDuration() {}, setCurrentTrackIndex() {},
             setMediaSrc: src => sources.push(src), recordPCloudDebug() {},
             activeReviewRef: {current:null},setReviewSession() {},beginSubtitleReview() {},
             setRawSubtitles: subs => { if (subs.length) captions.push(subs); }, setSubtitles() {}, setCurrentIndex() {},

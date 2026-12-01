@@ -917,7 +917,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.358 · preserve-cue-spanning-sentences";
+const APP_VERSION = "v5.359 · finish-shadow-playlist-tracks";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -5038,6 +5038,7 @@ const parseLRC = (data) => {
     // Also accept explicit hours without interpreting them as minute/second tags.
     const timeRegex = /\[(?:(\d+):)?(\d+):(\d{1,2})(?:\.(\d{1,3}))?\]/g;
     let entries = [];
+    const emptyTimestamps = [];
     lines.forEach(line => {
         let match;
         const matches = [];
@@ -5052,13 +5053,17 @@ const parseLRC = (data) => {
             const lastMatch = matches[matches.length - 1];
             const text = line.substring(lastMatch.index + lastMatch.length).trim();
             if (text) matches.forEach(m => entries.push({ start: m.time, text: text }));
+            else matches.forEach(m => emptyTimestamps.push(m.time));
         }
     });
     entries.sort((a, b) => a.start - b.start);
+    const lastStart = entries.at(-1)?.start;
+    const terminalEnd = emptyTimestamps.reduce((end,time)=>time>lastStart?Math.min(end,time):end,Infinity);
     const subs = entries.map((entry, index) => ({
         id: index + 1,
         start: entry.start,
-        end: entries[index + 1] ? entries[index + 1].start : (entry.start + 5),
+        end: entries[index + 1]?.start ?? (Number.isFinite(terminalEnd) ? terminalEnd : entry.start + 5),
+        ...(index === entries.length - 1 && !Number.isFinite(terminalEnd) ? { inferredEnd: true } : {}),
         text: entry.text
     }));
     return clampSubtitles(subs);
@@ -13388,9 +13393,15 @@ export default function App() {
     const [, refreshSentenceRange] = useState(0);
 
     const sentenceMediaEnd = Number(duration) > 0 ? Number(duration) : Infinity;
+    const getSentenceSourceEnd = sub => {
+        const end = Math.max(Number(sub?.start) || 0, Number(sub?.end) || 0);
+        const lastRaw = rawSubtitles.at(-1);
+        return sub && sub === subtitles.at(-1) && lastRaw?.inferredEnd && sub.end === lastRaw.end &&
+            Number.isFinite(sentenceMediaEnd) && sentenceMediaEnd > lastRaw.start ? sentenceMediaEnd : end;
+    };
     const fitSentenceSelection = (sub, desiredStart, desiredLength) => {
         const originalStart = Math.max(0, Number(sub.start) || 0);
-        const originalEnd = Math.max(originalStart, Number(sub.end) || 0);
+        const originalEnd = getSentenceSourceEnd(sub);
         const minimum = originalStart - sentenceTimelineBuffers.before;
         const maximum = originalEnd + sentenceTimelineBuffers.after;
         const length = Math.min(desiredLength, maximum - minimum);
@@ -13400,7 +13411,7 @@ export default function App() {
         const firstStart = overlap > 0 ? Math.max(minimum, overlap - length) : minimum;
         const lastStart = overlap > 0 ? Math.min(maximum - length, sentenceMediaEnd - overlap) : maximum - length;
         const start = Math.max(firstStart, Math.min(lastStart, desiredStart));
-        return { sub, track: currentTrackIndex, start, end: start + length };
+        return { sub, track: currentTrackIndex, originalEnd, start, end: start + length };
     };
 
     const getSentencePlaybackRange = ({start, end}) => ({
@@ -13410,18 +13421,18 @@ export default function App() {
 
     const resolveSentenceRange = (sub) => {
         const previous = sentenceRangeRef.current;
-        if (previous?.sub === sub && previous.track === currentTrackIndex) {
-            return fitSentenceSelection(sub, previous.start, previous.end - previous.start);
+        const end = getSentenceSourceEnd(sub);
+        if (previous?.sub === sub && previous.track === currentTrackIndex && (previous.originalEnd === end || previous.adjusted)) {
+            return { ...fitSentenceSelection(sub, previous.start, previous.end - previous.start), adjusted: previous.adjusted };
         }
         const index = subtitles.indexOf(sub);
         const carriesPreviousEnd = previous?.track === currentTrackIndex
             && index > 0 && subtitles[index - 1] === previous.sub;
         const carriesNextStart = previous?.track === currentTrackIndex
             && index >= 0 && subtitles[index + 1] === previous.sub;
-        const offset = carriesPreviousEnd ? previous.end - Number(previous.sub.end)
+        const offset = carriesPreviousEnd ? previous.end - (previous.originalEnd ?? Number(previous.sub.end))
             : carriesNextStart ? previous.start - Number(previous.sub.start) : 0;
         const originalStart = Math.max(0, Number(sub.start) || 0);
-        const end = Math.max(originalStart, Number(sub.end) || 0);
         // Initial file playback includes the audio before the first LRC tag.
         // Keep a nearby opening on replay, while respecting shorter buffers.
         const openingLead = Math.min(3, sentenceTimelineBuffers.before);
@@ -13435,11 +13446,11 @@ export default function App() {
             ? resolveSentenceRange(sub)
             : null;
         refreshSentenceRange(value => value + 1);
-    }, [currentTrackIndex, currentIndex, subtitles, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
+    }, [currentTrackIndex, currentIndex, subtitles, rawSubtitles, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
 
     const sentenceSub = subtitles[currentIndex];
     const sentenceOriginalStart = Math.max(0, Number(sentenceSub?.start) || 0);
-    const sentenceOriginalEnd = Math.max(sentenceOriginalStart, Number(sentenceSub?.end) || 0);
+    const sentenceOriginalEnd = getSentenceSourceEnd(sentenceSub);
     // Keep the configured buffers visible even at EOF/zero. Playback boundaries
     // are separate: unavailable audio is shown explicitly instead of disappearing.
     const sentenceTimelineStart = sentenceOriginalStart - sentenceTimelineBuffers.before;
@@ -13471,6 +13482,7 @@ export default function App() {
             else range.end = Math.min(sentenceTimelineEnd, Math.max(time, range.start + minimum, sentencePlayableStart + minimum));
             sentenceRangeRef.current = range;
         }
+        sentenceRangeRef.current.adjusted = true;
         refreshSentenceRange(value => value + 1);
     };
 
@@ -15128,6 +15140,7 @@ export default function App() {
             suppressNextAutoWatchRef.current = true;
         }
         setCurrentTime(0);
+        setDuration(0);
         tailMarkedRef.current = false;
         setCurrentTrackIndex(index);
         currentRepeatRef.current = 0;
@@ -15187,6 +15200,7 @@ export default function App() {
     };
 
     const handlePlaylistEnd = () => {
+        if (trackLoadRef.current.active) return;
         const list = playlistRef.current || [];
         if (list.length == 0) { setIsPlaying(false); return; }
         const mode = playlistLoopModeRef.current;
@@ -15475,6 +15489,7 @@ export default function App() {
             playbackRate,
             currentRepeatRef,
             jumpToSubtitle,
+            handlePlaylistEnd,
             setIsPlaying,
             setIsWaitingShadow,
             setShadowCountdown,
@@ -15483,7 +15498,7 @@ export default function App() {
             playbackMode,
             worker: workerRef.current
         };
-    }, [isPlaying, subtitles, currentIndex, isShadowing, isEchoMode, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, isSmartMode, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
+    }, [isPlaying, subtitles, rawSubtitles, currentIndex, isShadowing, isEchoMode, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, isSmartMode, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
 
     // Re-implement the `onmessage` logic with correct Ref usage:
     useEffect(() => {
@@ -15494,7 +15509,7 @@ export default function App() {
             const state = latestStateRef.current;
             if (!state || !state.player) return;
 
-            const { player, isPlaying, isGapPausingRef, subtitles, currentIndex, setCurrentIndex, isShadowing, isEchoMode, isWaitingShadowRef, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, currentRepeatRef, jumpToSubtitle, setIsPlaying, setIsWaitingShadow, setShadowCountdown, getBufferedRange, playbackMode, worker } = state;
+            const { player, isPlaying, isGapPausingRef, subtitles, currentIndex, setCurrentIndex, isShadowing, isEchoMode, isWaitingShadowRef, loopMode, shadowGapAdjustment, shadowRepeatCount, isShadowInfinite, isShadowGapOriginal, playbackRate, currentRepeatRef, jumpToSubtitle, handlePlaylistEnd, setIsPlaying, setIsWaitingShadow, setShadowCountdown, getBufferedRange, playbackMode, worker } = state;
             if (progressSeekRef.current.dragging || mediaSeekRef.current.active) return;
             if (progressSeekRef.current.pendingIndex != null) {
                 if (currentIndex !== progressSeekRef.current.pendingIndex) return;
@@ -15503,10 +15518,11 @@ export default function App() {
 
             if (type === 'TIMER_DONE' && reviewPlaybackRef.current.enabled && !reviewPlaybackRef.current.echo)return;
             if (type === 'TICK' && tickReviewPlayback(reviewPlaybackRef.current)) return;
-            if (type === 'TICK') {
+            if (type === 'TICK' || type === 'MEDIA_ENDED') {
                 if (player.seeking || isGapPausingRef.current) return;
-                const endedSingleSentence = player.ended && playbackMode !== 'continuous' && loopMode === 'single';
-                if (!isPlaying && !endedSingleSentence) return;
+                const endedSentence = player.ended && playbackMode !== 'continuous' &&
+                    (loopMode === 'single' || type === 'MEDIA_ENDED');
+                if (!isPlaying && !endedSentence) return;
                 // Echo Method owns the A-B time range and must not trigger the
                 // normal subtitle-end pause/advance behavior.
                 if (isEchoMode) return;
@@ -15528,16 +15544,15 @@ export default function App() {
                 if (subtitles && subtitles.length > 0 && currentIndex !== -1) {
                     const currentSub = subtitles[currentIndex];
                     if (!currentSub) return;
-                    const { end } = getBufferedRange(currentSub);
+                    const range = getBufferedRange(currentSub);
                     // Continuous mode is normal media playback: it must never stop
                     // at a subtitle boundary, even if a shadow/loop setting remains
                     // selected.  The TICK below still advances currentIndex, keeping
                     // subtitles and any opened reference document in sync.
                     const shouldPauseAtEnd = playbackMode !== 'continuous';
 
-                    if (now >= end || endedSingleSentence) {
+                    if (now >= range.end || endedSentence) {
                         if (shouldPauseAtEnd && !isShadowing && loopMode === 'single') {
-                            const range = getBufferedRange(currentSub);
                             seekThenMaybePlay(range.start, true, null, { bufferedEnd: range.end });
                             return;
                         }
@@ -15547,7 +15562,7 @@ export default function App() {
 
                             // SHADOW LOGIC
                             // Delay Logic handled by Worker now
-                            const sentenceDuration = currentSub.end - currentSub.start;
+                            const sentenceDuration = Math.max(0, range.end - range.start);
                             const effectiveDuration = sentenceDuration / playbackRate;
                             const baseWait = isShadowGapOriginal ? effectiveDuration : 0;
                             const waitSec = Math.max(0, baseWait + shadowGapAdjustment);
@@ -15583,6 +15598,13 @@ export default function App() {
                 if (typeof e.data?.token === 'number' && e.data.token !== timerTokenRef.current) return;
                 // Timer finished, unlock and proceed
                 isGapPausingRef.current = false;
+                const advanceSentence = () => {
+                    const mediaEnd = Number(player.duration) > 0 ? Number(player.duration) : Infinity;
+                    const next = subtitles.findIndex((cue,index)=>index>currentIndex && cue.start<mediaEnd);
+                    if (next >= 0) jumpToSubtitle(next);
+                    else if (loopMode === 'all') handlePlaylistEnd();
+                    else setIsPlaying(false);
+                };
 
                 if (isShadowing) {
                     if (isWaitingShadowRef.current) {
@@ -15590,31 +15612,14 @@ export default function App() {
                         setIsWaitingShadow(false);
                         currentRepeatRef.current += 1;
 
-                        if (isShadowInfinite || currentRepeatRef.current < shadowRepeatCount) {
-                            if (player) {
-                                const currentSub = subtitles[currentIndex];
-                                const range = getBufferedRange(currentSub);
-                                seekThenMaybePlay(range.start, true, null, { bufferedEnd: range.end });
-                            }
+                        const range = getBufferedRange(subtitles[currentIndex]);
+                        if (range.end > range.start && (isShadowInfinite || currentRepeatRef.current < shadowRepeatCount)) {
+                            seekThenMaybePlay(range.start, true, null, { bufferedEnd: range.end });
                         } else {
                             currentRepeatRef.current = 0;
-                            const isLastSubtitle = currentIndex >= subtitles.length - 1;
-                            if (loopMode === 'all') {
-                                if (isLastSubtitle) {
-                                    // Do not switch track here; let <video onEnded> control playlist transitions.
-                                    setIsPlaying(false);
-                                } else {
-                                    let nextIdx = currentIndex + 1;
-                                    if (nextIdx >= subtitles.length) nextIdx = 0;
-                                    jumpToSubtitle(nextIdx);
-                                }
-                            } else if (loopMode === 'none') {
-                                if (currentIndex + 1 < subtitles.length) jumpToSubtitle(currentIndex + 1);
-                                else setIsPlaying(false);
-                            } else {
-                                const range = getBufferedRange(subtitles[currentIndex]);
+                            if (loopMode === 'single' && range.end > range.start) {
                                 seekThenMaybePlay(range.start, true, null, { bufferedEnd: range.end });
-                            }
+                            } else advanceSentence();
                         }
                     }
                 } else {
@@ -15623,21 +15628,7 @@ export default function App() {
                     if (loopMode === 'single') {
                         const range = getBufferedRange(currentSub);
                         seekThenMaybePlay(range.start, true, null, { bufferedEnd: range.end });
-                    } else if (loopMode === 'all') {
-                        let nextIdx = currentIndex + 1;
-                        if (nextIdx >= subtitles.length) {
-                            // Do not switch track here; let <video onEnded> control playlist transitions.
-                            setIsPlaying(false);
-                            return;
-                        }
-                        if (nextIdx < subtitles.length) jumpToSubtitle(nextIdx);
-                    } else if (loopMode === 'none') {
-                        if (currentIndex + 1 < subtitles.length) {
-                            jumpToSubtitle(currentIndex + 1);
-                        } else {
-                            setIsPlaying(false);
-                        }
-                    }
+                    } else advanceSentence();
                 }
             }
         };
@@ -25902,10 +25893,11 @@ ${userQ}`;
                                 // Ensure progress reaches 100% when the media completes
                                 markAllSubtitlesWatched();
                                 if (echoModeRef.current) return;
-                                // In sentence-loop drill, never auto-switch track at media end.
-                                if (loopModeRef.current === 'single' && latestStateRef.current.playbackMode !== 'continuous') {
-                                    // The last sentence may end exactly at media EOF, before a heartbeat.
-                                    workerRef.current?.onmessage?.({ data: { type: 'TICK' } });
+                                const state = latestStateRef.current;
+                                if (state.playbackMode !== 'continuous' && state.subtitles[state.currentIndex] &&
+                                    (loopModeRef.current === 'single' || loopModeRef.current === 'all')) {
+                                    // Finish the sentence's replay and shadow gap before advancing the playlist.
+                                    workerRef.current?.onmessage?.({ data: { type: 'MEDIA_ENDED' } });
                                     return;
                                 }
                                 // Use the single playlist transition path. It

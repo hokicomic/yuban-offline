@@ -12,7 +12,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const state = source.slice(source.indexOf('    const sentenceTimelineRef ='), source.indexOf('    const getBufferedRange ='));
         const view = source.slice(source.indexOf('    const renderSentenceTimeline ='), source.indexOf('    return (\n        <AudioCacheContext.Provider'));
         const compiled = await transform(state + view + '\nrenderSentenceTimeline();', { loader: 'jsx', format: 'cjs' });
-        const c = { React, restorePlaybackFocusAfterTimelinePointer() {}, useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
+        const c = { React, rawSubtitles: [], restorePlaybackFocusAfterTimelinePointer() {}, useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
             subtitles: [{ start, end: start + 15 }], currentIndex: 0, currentTrackIndex: 0,
             playbackMode: 'sentence', duration: 100, currentTime: start, isEchoMode: false,
             sentenceTimelineBuffers: { before, after }, ...overrides };
