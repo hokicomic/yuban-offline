@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.355 · preserve-aligned-sentence-timing";
+const APP_VERSION = "v5.356 · clipped-sentence-playback";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -12481,15 +12481,31 @@ export default function GeminiPlayer() {
     const [sentenceAbLinked, setSentenceAbLinked] = useState(true);
     const [, refreshSentenceRange] = useState(0);
 
+    const sentenceMediaEnd = Number(duration) > 0 ? Number(duration) : Infinity;
+    const fitSentenceSelection = (sub, desiredStart, desiredLength) => {
+        const originalStart = Math.max(0, Number(sub.start) || 0);
+        const originalEnd = Math.max(originalStart, Number(sub.end) || 0);
+        const minimum = originalStart - sentenceTimelineBuffers.before;
+        const maximum = originalEnd + sentenceTimelineBuffers.after;
+        const length = Math.min(desiredLength, maximum - minimum);
+        // A linked selection keeps its length on the rail. Keep a sliver of
+        // playable audio in reach even if the buffer extends beyond the file.
+        const overlap = Math.min(0.08, length, Math.max(0, Math.min(maximum, sentenceMediaEnd) - Math.max(0, minimum)));
+        const firstStart = overlap > 0 ? Math.max(minimum, overlap - length) : minimum;
+        const lastStart = overlap > 0 ? Math.min(maximum - length, sentenceMediaEnd - overlap) : maximum - length;
+        const start = Math.max(firstStart, Math.min(lastStart, desiredStart));
+        return { sub, track: currentTrackIndex, start, end: start + length };
+    };
+
+    const getSentencePlaybackRange = ({start, end}) => ({
+        start: Math.min(sentenceMediaEnd, Math.max(0, start)),
+        end: Math.min(sentenceMediaEnd, Math.max(0, end))
+    });
+
     const resolveSentenceRange = (sub) => {
         const previous = sentenceRangeRef.current;
         if (previous?.sub === sub && previous.track === currentTrackIndex) {
-            const minimum = Math.max(0, Number(sub.start) - sentenceTimelineBuffers.before);
-            const maximum = Math.min(Number(duration) > 0 ? Number(duration) : Infinity, Number(sub.end) + sentenceTimelineBuffers.after);
-            const length = Math.min(previous.end - previous.start, Math.max(0, maximum - minimum));
-            const start = Math.max(minimum, Math.min(previous.start, maximum - length));
-            if (start === previous.start && start + length === previous.end) return previous;
-            return { ...previous, start, end: start + length };
+            return fitSentenceSelection(sub, previous.start, previous.end - previous.start);
         }
         const index = subtitles.indexOf(sub);
         const carriesPreviousEnd = previous?.track === currentTrackIndex
@@ -12499,14 +12515,8 @@ export default function GeminiPlayer() {
         const offset = carriesPreviousEnd ? previous.end - Number(previous.sub.end)
             : carriesNextStart ? previous.start - Number(previous.sub.start) : 0;
         const originalStart = Math.max(0, Number(sub.start) || 0);
-        const end = Number(sub.end) || originalStart;
-        const mediaEnd = Number(duration) > 0 ? Number(duration) : Infinity;
-        const shift = Math.max(-sentenceTimelineBuffers.before, -originalStart, Math.min(offset, sentenceTimelineBuffers.after, mediaEnd - end));
-        return {
-            sub, track: currentTrackIndex,
-            start: originalStart + shift,
-            end: end + shift
-        };
+        const end = Math.max(originalStart, Number(sub.end) || 0);
+        return fitSentenceSelection(sub, originalStart + offset, end - originalStart);
     };
 
     useEffect(() => {
@@ -12515,7 +12525,7 @@ export default function GeminiPlayer() {
             ? resolveSentenceRange(sub)
             : null;
         refreshSentenceRange(value => value + 1);
-    }, [currentTrackIndex, currentIndex, subtitles, playbackMode, sentenceTimelineBuffers]);
+    }, [currentTrackIndex, currentIndex, subtitles, playbackMode, sentenceTimelineBuffers, sentenceMediaEnd]);
 
     const sentenceSub = subtitles[currentIndex];
     const sentenceOriginalStart = Math.max(0, Number(sentenceSub?.start) || 0);
@@ -12525,7 +12535,7 @@ export default function GeminiPlayer() {
     const sentenceTimelineStart = sentenceOriginalStart - sentenceTimelineBuffers.before;
     const sentenceTimelineEnd = sentenceOriginalEnd + sentenceTimelineBuffers.after;
     const sentencePlayableStart = Math.max(0, sentenceTimelineStart);
-    const sentencePlayableEnd = Math.min(Number(duration) > 0 ? Number(duration) : Infinity, sentenceTimelineEnd);
+    const sentencePlayableEnd = Math.min(sentenceMediaEnd, sentenceTimelineEnd);
     const sentenceTimelineSpan = Math.max(0.001, sentenceTimelineEnd - sentenceTimelineStart);
     const sentenceTickStep = sentenceTimelineSpan <= 30 ? 1 : sentenceTimelineSpan <= 120 ? 5 : 10;
     const sentenceTimelineTicks = Array.from({ length: Math.max(0, Math.floor(sentenceTimelineEnd / sentenceTickStep) - Math.ceil(sentenceTimelineStart / sentenceTickStep) + 1) },
@@ -12533,6 +12543,7 @@ export default function GeminiPlayer() {
     const sentenceSelectedRange = sentenceSub
         ? resolveSentenceRange(sentenceSub)
         : { start: sentenceOriginalStart, end: sentenceOriginalEnd };
+    const sentencePlaybackRange = getSentencePlaybackRange(sentenceSelectedRange);
     const sentencePosition = (time) => `${Math.max(0, Math.min(100, (time - sentenceTimelineStart) / Math.max(0.001, sentenceTimelineEnd - sentenceTimelineStart) * 100))}%`;
 
     const adjustSentenceMarker = (point, event) => {
@@ -12541,22 +12552,22 @@ export default function GeminiPlayer() {
         const time = sentenceTimelineStart + Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width)) * (sentenceTimelineEnd - sentenceTimelineStart);
         const previous = sentenceRangeRef.current?.sub === sentenceSub ? sentenceRangeRef.current : sentenceSelectedRange;
         const range = { ...previous, sub: sentenceSub, track: currentTrackIndex, start: previous.start, end: previous.end };
+        const length = range.end - range.start;
         if (sentenceAbLinked) {
-            const delta = Math.max(sentencePlayableStart - range.start,
-                Math.min(time - (point === 'A' ? range.start : range.end), sentencePlayableEnd - range.end));
-            range.start += delta;
-            range.end += delta;
-        } else if (point === 'A') range.start = Math.max(sentencePlayableStart, Math.min(time, range.end - 0.08));
-        else range.end = Math.min(sentencePlayableEnd, Math.max(time, range.start + 0.08));
-        sentenceRangeRef.current = range;
+            sentenceRangeRef.current = fitSentenceSelection(sentenceSub, point === 'A' ? time : time - length, length);
+        } else {
+            const minimum = Math.min(0.08, length, Math.max(0, sentencePlayableEnd - sentencePlayableStart));
+            if (point === 'A') range.start = Math.max(sentenceTimelineStart, Math.min(time, range.end - minimum, sentencePlayableEnd - minimum));
+            else range.end = Math.min(sentenceTimelineEnd, Math.max(time, range.start + minimum, sentencePlayableStart + minimum));
+            sentenceRangeRef.current = range;
+        }
         refreshSentenceRange(value => value + 1);
     };
 
     const getBufferedRange = (sub) => {
         if (!sub) return { start: 0, end: 0 };
         if (playbackMode === 'sentence' && !echoModeRef.current) {
-            const range = resolveSentenceRange(sub);
-            return { start: range.start, end: range.end };
+            return getSentencePlaybackRange(resolveSentenceRange(sub));
         }
         const pad = Math.max(0, Number(timePadding) || 0);
         const baseEnd = Number(sub.end || 0);
@@ -24588,7 +24599,7 @@ ${userQ}`;
                                     {sentenceTimelineTicks.map(time => (
                                         <span key={time} aria-hidden="true" className="absolute top-1/2 h-3 -translate-y-1/2 border-l border-slate-400/70 pointer-events-none" style={{ left: sentencePosition(time) }} />
                                     ))}
-                                    <div className="absolute top-1/2 h-2 -translate-y-1/2 rounded-full bg-blue-600" style={{ left: sentencePosition(sentenceSelectedRange.start), width: `${Math.max(0, (sentenceSelectedRange.end - sentenceSelectedRange.start) / Math.max(0.001, sentenceTimelineEnd - sentenceTimelineStart) * 100)}%` }} />
+                                    <div className="absolute top-1/2 h-2 -translate-y-1/2 rounded-full bg-blue-600 pointer-events-none" style={{ left: sentencePosition(sentencePlaybackRange.start), width: `${(sentencePlaybackRange.end - sentencePlaybackRange.start) / sentenceTimelineSpan * 100}%` }} />
                                     {['start', 'end'].map(edge => (
                                         <div key={edge} className="absolute inset-y-0 z-[15] pointer-events-none" style={{ left: sentencePosition(edge === 'start' ? sentenceOriginalStart : sentenceOriginalEnd) }}>
                                             <span className={`absolute top-0 whitespace-nowrap rounded bg-slate-800 px-1 text-[10px] font-bold text-white ${edge === 'end' ? '-translate-x-full' : ''}`}>{edge === 'start' ? '原起點' : '原終點'}</span>
@@ -24620,9 +24631,11 @@ ${userQ}`;
                                                 sentenceDragRef.current = null;
                                                 const range = sentenceRangeRef.current;
                                                 if (range && playerRef.current) {
-                                                    seekThenMaybePlay(range.start, Boolean(resume));
-                                                    setCurrentTime(range.start);
-                                                    setIsPlaying(Boolean(resume));
+                                                    const {start, end} = getSentencePlaybackRange(range);
+                                                    const shouldPlay = Boolean(resume && end > start);
+                                                    seekThenMaybePlay(start, shouldPlay, null, { bufferedEnd: end });
+                                                    setCurrentTime(start);
+                                                    setIsPlaying(shouldPlay);
                                                 }
                                             }}
                                             onPointerCancel={() => { sentenceDragRef.current = null; }}
@@ -24631,7 +24644,7 @@ ${userQ}`;
                                 </div>
                                 <div className="flex justify-between gap-2 pb-1 text-[9px] leading-3 text-slate-500" aria-label="單句時間軸可用範圍">
                                     <span>前可用 {Math.max(0, sentenceOriginalStart - sentencePlayableStart).toFixed(1)}s</span>
-                                    <span>每格 {sentenceTickStep}s{sentenceTimelineStart < 0 || sentenceTimelineEnd > sentencePlayableEnd ? ' · 斜線區無音訊' : ''}</span>
+                                    <span>每格 {sentenceTickStep}s{sentenceTimelineStart < 0 || sentenceTimelineEnd > sentencePlayableEnd ? ' · 斜線區無音訊，可拖曳' : ''}</span>
                                     <span>後可用 {Math.max(0, sentencePlayableEnd - sentenceOriginalEnd).toFixed(1)}s</span>
                                 </div>
                             </div>

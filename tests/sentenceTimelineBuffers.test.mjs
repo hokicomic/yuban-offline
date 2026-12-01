@@ -47,18 +47,41 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         c.currentIndex = 1; c.currentTrackIndex = 1; effects[0]();
         assert.equal(api.getBufferedRange(next).start, 25, 'offset never transfers between media files');
     });
-    test('visible buffers remain complete while draggable audio respects media boundaries: ' + file, () => {
-        const c = { useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
-            subtitles: [{ start: 2, end: 7 }], currentIndex: 0, currentTrackIndex: 0,
-            playbackMode: 'sentence', duration: 10, sentenceTimelineBuffers: { before: 60, after: 60 } };
-        const code = source.slice(source.indexOf('    const sentenceTimelineRef ='), source.indexOf('    const getBufferedRange ='));
-        const bounds = vm.runInNewContext(code + '\n({start:sentenceTimelineStart,end:sentenceTimelineEnd,playableStart:sentencePlayableStart,playableEnd:sentencePlayableEnd,adjustSentenceMarker,sentenceRangeRef,sentenceTimelineRef})', c);
-        assert.equal(bounds.start, -58); assert.equal(bounds.end, 67);
-        assert.equal(bounds.playableStart, 0); assert.equal(bounds.playableEnd, 10);
-        bounds.sentenceTimelineRef.current = { getBoundingClientRect: () => ({ left: 0, width: 125 }) };
-        bounds.adjustSentenceMarker('A', { clientX: 0 });
-        assert.equal(bounds.sentenceRangeRef.current.start, 0, 'unavailable front buffer cannot seek before zero');
-        bounds.adjustSentenceMarker('B', { clientX: 125 });
-        assert.equal(bounds.sentenceRangeRef.current.end, 10, 'unavailable tail buffer cannot seek past EOF');
+    test('playback uses only the audible portion of a selection dragged past either file boundary: ' + file, () => {
+        const code = source.slice(source.indexOf('    const sentenceTimelineRef ='), source.indexOf('    const clearSurvivalPauseTimer ='));
+        for (const [sub,marker,selection,expectedAudio] of [
+            [{ start: 0, end: 3 }, 'A', [-1,2], [0,2]],
+            [{ start: 7, end: 10 }, 'B', [8,11], [8,10]]
+        ]) {
+            const c = { useRef: current => ({ current }), useState: initial => [initial, () => {}], useEffect() {},
+                subtitles: [sub], currentIndex: 0, currentTrackIndex: 0, echoModeRef: { current: false },
+                playbackMode: 'sentence', duration: 10, sentenceTimelineBuffers: { before: 3, after: 3 } };
+            const bounds = vm.runInNewContext(code + '\n({railStart:sentenceTimelineStart,getBufferedRange,adjustSentenceMarker,sentenceRangeRef,sentenceTimelineRef})', c);
+            bounds.sentenceTimelineRef.current = { getBoundingClientRect: () => ({ left: 0, width: 9 }) };
+            bounds.adjustSentenceMarker(marker, { clientX: selection[marker==='A'?0:1] - bounds.railStart });
+            assert.deepEqual([bounds.sentenceRangeRef.current.start,bounds.sentenceRangeRef.current.end],selection);
+            const audio=bounds.getBufferedRange(sub);
+            assert.deepEqual([audio.start,audio.end],expectedAudio);
+            bounds.adjustSentenceMarker(marker, { clientX: marker==='A'?0:9 });
+            const edge=bounds.getBufferedRange(sub);
+            assert.ok(edge.end>edge.start && edge.start>=0 && edge.end<=10,'the selection keeps a small playable portion');
+            bounds.adjustSentenceMarker(marker, { clientX: sub[marker==='A'?'start':'end']-bounds.railStart });
+            const restored=bounds.getBufferedRange(sub);
+            assert.deepEqual([restored.start,restored.end],[sub.start,sub.end],'dragging back restores the original duration');
+        }
+    });
+    test('unlinked markers can extend over both file boundaries: ' + file, () => {
+        const sub={ start: 0, end: 3 };
+        const c={useRef: current=>({current}),useState: initial=>[initial===true?false:initial,()=>{}],useEffect(){},
+            subtitles:[sub],currentIndex:0,currentTrackIndex:0,echoModeRef:{current:false},playbackMode:'sentence',
+            duration:3,sentenceTimelineBuffers:{before:3,after:3}};
+        const code=source.slice(source.indexOf('    const sentenceTimelineRef ='),source.indexOf('    const clearSurvivalPauseTimer ='));
+        const api=vm.runInNewContext(code+'\n({getBufferedRange,adjustSentenceMarker,sentenceRangeRef,sentenceTimelineRef})',c);
+        api.sentenceTimelineRef.current={getBoundingClientRect:()=>({left:0,width:9})};
+        api.adjustSentenceMarker('A',{clientX:2});
+        api.adjustSentenceMarker('B',{clientX:7});
+        assert.deepEqual([api.sentenceRangeRef.current.start,api.sentenceRangeRef.current.end],[-1,4]);
+        const audio=api.getBufferedRange(sub);
+        assert.deepEqual([audio.start,audio.end],[0,3]);
     });
 }
