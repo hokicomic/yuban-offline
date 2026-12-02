@@ -917,7 +917,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.359 · finish-shadow-playlist-tracks";
+const APP_VERSION = "v5.360 · side-by-side-caption-correction";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -26221,20 +26221,29 @@ ${userQ}`;
                                 </div>
                             </SubtitleFloatingPanel>}
                             {openCaptionCorrectionOptions.length>0 && <SubtitleFloatingPanel title="字幕校正" anchor={captionPopover.anchor} onClose={closeCaptionPopover}>
-                                {openCaptionCorrectionOptions.map(({suggestion,choice})=><div key={suggestion.signature} className="space-y-1.5 border-b border-slate-100 py-1 last:border-0">
-                                    {suggestion.side==='difference' ? <div className="grid grid-cols-[auto_1fr] gap-x-2 text-xs">
-                                        <span className="text-slate-500">原字幕</span><bdi className="break-words">{suggestion.edit.from || '（無）'}</bdi>
-                                        <span className="text-slate-500">文本</span><bdi className="break-words">{suggestion.edit.to || '（刪除）'}</bdi>
-                                    </div> : <p className="text-xs">{suggestion.side==='leading'?'句首可能漏字':'句尾可能漏字'}　<bdi>{suggestion.text}</bdi></p>}
-                                    <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                                        <button type="button" disabled={choice==='text'} onClick={()=>selectCaptionCorrection(suggestion,'text')}
-                                            className="rounded border border-blue-200 bg-blue-50 px-2 py-1 text-blue-700 disabled:opacity-55">
-                                            {choice==='text'?'已採用文本':suggestion.side==='difference'?'採用文本':'補回'}</button>
-                                        {suggestion.side==='difference' && <button type="button" disabled={choice==='original'} onClick={()=>selectCaptionCorrection(suggestion,'original')}
-                                            className="rounded border border-slate-300 px-2 py-1 disabled:opacity-55">{choice==='original'?'已照原字幕':'照原字幕'}</button>}
+                                {openCaptionCorrectionOptions.map(({suggestion,choice})=>{
+                                    const difference=suggestion.side==='difference';
+                                    return <div key={suggestion.signature} className="space-y-1.5 border-b border-slate-100 py-1 text-xs last:border-0">
+                                        {!difference && <p className="text-slate-500">{suggestion.side==='leading'?'句首可能漏字':'句尾可能漏字'}</p>}
+                                        <div className="grid grid-cols-2 gap-3">
+                                            <div className="flex min-w-0 flex-col items-start gap-1.5">
+                                                <span className="text-slate-500">原字幕</span>
+                                                <bdi className="max-w-full flex-1 [overflow-wrap:anywhere]">{difference ? suggestion.edit.from || '（無）' : '（缺字）'}</bdi>
+                                                {difference && <button type="button" disabled={choice==='original'} onClick={()=>selectCaptionCorrection(suggestion,'original')}
+                                                    className="max-w-full rounded border border-slate-300 px-2 py-1 [overflow-wrap:anywhere] disabled:opacity-55">
+                                                    {choice==='original'?'已照原字幕':'照原字幕'}</button>}
+                                            </div>
+                                            <div className="flex min-w-0 flex-col items-start gap-1.5">
+                                                <span className="text-slate-500">文本</span>
+                                                <bdi className="max-w-full flex-1 [overflow-wrap:anywhere]">{difference ? suggestion.edit.to || '（刪除）' : suggestion.text}</bdi>
+                                                <button type="button" disabled={choice==='text'} onClick={()=>selectCaptionCorrection(suggestion,'text')}
+                                                    className="max-w-full rounded border border-blue-200 bg-blue-50 px-2 py-1 text-blue-700 [overflow-wrap:anywhere] disabled:opacity-55">
+                                                    {choice==='text'?'已採用文本':difference?'採用文本':'補回'}</button>
+                                            </div>
+                                        </div>
                                         {choice && <button type="button" onClick={()=>selectCaptionCorrection(suggestion,'reset')} className="px-1 py-1 text-slate-600">重設此處</button>}
-                                    </div>
-                                </div>)}
+                                    </div>;
+                                })}
                             </SubtitleFloatingPanel>}
                             {captionPopover?.type==='candidates' && captionPopover.cue===captionCue && isTopPanelDocumentMode && currentSubtitlePresentation?.candidates?.length > 1 &&
                                 <SubtitleFloatingPanel title="文本對齊候選" anchor={captionPopover.anchor} onClose={closeCaptionPopover} wide>

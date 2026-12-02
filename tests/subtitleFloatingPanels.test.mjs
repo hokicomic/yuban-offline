@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import vm from 'node:vm';
+import React from 'react';
+import {transform} from 'esbuild';
 
 for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
     const source=readFileSync(new URL('../'+filename,import.meta.url),'utf8');
@@ -132,5 +134,35 @@ for(const filename of ['yuban-original.jsx','語伴20260713.1-codex.js']){
         assert.match(after,/<\/div>\s+\{captionPopover\?\.type==='review'.*?<SubtitleFloatingPanel/su);
         assert.match(after,/openCaptionCorrectionOptions\.length>0 && <SubtitleFloatingPanel/u);
         assert.match(after,/<SubtitleStudyNotes/u);
+    });
+    test('caption correction puts each action under its own wording: '+filename,async()=>{
+        const snippet=slice('{openCaptionCorrectionOptions.length>0',"{captionPopover?.type==='candidates' && captionPopover.cue").trim().slice(1,-1);
+        const {code}=await transform('const panel='+snippet+'; panel;', {loader:'jsx'});
+        const difference={signature:'change',side:'difference',edit:{from:'靴下',to:'くつした'}};
+        const omission={signature:'missing',side:'leading',text:'That'};
+        const calls=[];
+        const panel=vm.runInNewContext(code,{React,SubtitleFloatingPanel(){},closeCaptionPopover(){},captionPopover:{},
+            openCaptionCorrectionOptions:[{suggestion:difference,choice:'original'},{suggestion:omission,choice:null}],
+            selectCaptionCorrection:(suggestion,choice)=>calls.push([suggestion,choice])});
+        const [change,missing]=panel.props.children;
+        const grid=change.props.children[1];
+        assert.match(grid.props.className,/grid-cols-2/u);
+        const [original,reference]=grid.props.children.map(column=>column.props.children);
+        for(const [column,label,value,button] of [
+            [original,'原字幕','靴下','已照原字幕'],[reference,'文本','くつした','採用文本']
+        ]) {
+            assert.equal(column[0].props.children,label);
+            assert.equal(column[1].props.children,value);
+            assert.equal(column[2].props.children,button);
+        }
+        assert.equal(original[2].props.disabled,true);
+        reference[2].props.onClick();
+        change.props.children[2].props.onClick();
+        const [empty,filled]=missing.props.children[1].props.children.map(column=>column.props.children);
+        assert.equal(empty[1].props.children,'（缺字）');
+        assert.equal(empty[2],false);
+        assert.equal(filled[2].props.children,'補回');
+        filled[2].props.onClick();
+        assert.deepEqual(calls,[[difference,'text'],[difference,'reset'],[omission,'text']]);
     });
 }
