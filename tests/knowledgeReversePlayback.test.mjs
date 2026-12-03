@@ -8,7 +8,34 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
  const helpers=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='))+
   source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
  const readingBlocks=source.split('\n').find(line=>line.startsWith('const STUDY_NOTE_READING_BLOCKS='));
- const api=vm.runInNewContext(marker+'\n'+helpers+'\n'+readingBlocks+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture,findSubtitleLookupRange,findSubtitleReferenceLookup,readSubtitleLookupSelection,normalizeSubtitleUnicode,collectStudyNoteLookupMatches})');
+ const api=vm.runInNewContext(marker+'\n'+helpers+'\n'+readingBlocks+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture,findSubtitleLookupRange,findSubtitleReferenceLookup,readSubtitleLookupSelection,normalizeSubtitleUnicode,collectStudyNoteLookupMatches,installSubtitleLookupSelection})');
+ test('a new subtitle cannot search the retained selection until the user selects again: '+file,()=>{
+  const rootListeners=new Map(),docListeners=new Map(),timers=new Map(),hits=[];
+  let id=0,selected='明日';
+  const ownerDocument={addEventListener:(type,fn)=>docListeners.set(type,fn),removeEventListener:type=>docListeners.delete(type),
+   defaultView:{setTimeout:fn=>{timers.set(++id,fn);return id;},clearTimeout:key=>timers.delete(key)},
+   getSelection:()=>({rangeCount:1,getRangeAt:()=>({cloneContents:()=>({textContent:selected,querySelector:()=>null,querySelectorAll:()=>[]})})})};
+  const root={ownerDocument,contains:()=>true,addEventListener:(type,fn)=>rootListeners.set(type,fn),removeEventListener:type=>rootListeners.delete(type)};
+  const flush=()=>{const callbacks=[...timers.values()];timers.clear();callbacks.forEach(callback=>callback());};
+  const install=()=>api.installSubtitleLookupSelection(root,key=>hits.push(key));
+  const arm=install();
+  rootListeners.get('pointerdown')({type:'pointerdown',button:0});
+  docListeners.get('selectionchange')();flush();
+  assert.deepEqual(hits,['明日']);
+  docListeners.get('selectionchange')();
+  arm();
+  const cleanup=install();
+  selected='今日';
+  docListeners.get('selectionchange')();flush();
+  assert.deepEqual(hits,['明日'],'changing the rendered subtitle must not search stale native selections');
+  rootListeners.get('keydown')({type:'keydown',key:' ',shiftKey:false});
+  docListeners.get('selectionchange')();flush();
+  assert.deepEqual(hits,['明日']);
+  rootListeners.get('keydown')({type:'keydown',key:'ArrowRight',shiftKey:true});
+  docListeners.get('selectionchange')();flush();
+  assert.deepEqual(hits,['明日','今日']);
+  cleanup();
+ });
  test('note navigation finds every visible occurrence, deduplicates nested blocks and wraps both ways: '+file,()=>{
   const nodes=[
    {nodeValue:'今日と今日',order:0},

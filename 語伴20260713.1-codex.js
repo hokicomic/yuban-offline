@@ -954,7 +954,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.365 · study-note-match-navigation";
+const APP_VERSION = "v5.366 · reset-lookup-between-cues";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10080,6 +10080,34 @@ const readSubtitleLookupSelection = root => {
     if(fragment.querySelector('input,textarea'))return '';
     fragment.querySelectorAll('rt,rp,rtc,[data-furigana-copy-ignore],[aria-hidden="true"]').forEach(node=>node.remove());
     return fragment.textContent.trim();
+};
+
+const installSubtitleLookupSelection = (root,onLookup) => {
+    const doc=root?.ownerDocument,win=doc?.defaultView;
+    if(!win)return ()=>{};
+    let armed=false,timer;
+    const begin=event=>{
+        if(event.isTrusted===false || event.target?.closest?.('input,textarea,select,rt,[data-furigana-copy-ignore]'))return;
+        if(event.type==='pointerdown' ? event.button!==0 : !event.shiftKey || !/^(?:Arrow(?:Left|Right|Up|Down)|Home|End|PageUp|PageDown)$/u.test(event.key))return;
+        armed=true;
+    };
+    const lookup=()=>{
+        if(!armed)return;
+        win.clearTimeout(timer);
+        timer=win.setTimeout(()=>{
+            const key=normalizeSubtitleUnicode(readSubtitleLookupSelection(root)).key;
+            if(key)onLookup(key);
+        },160);
+    };
+    root.addEventListener('pointerdown',begin);
+    root.addEventListener('keydown',begin);
+    doc.addEventListener('selectionchange',lookup);
+    return ()=>{
+        root.removeEventListener('pointerdown',begin);
+        root.removeEventListener('keydown',begin);
+        doc.removeEventListener('selectionchange',lookup);
+        win.clearTimeout(timer);
+    };
 };
 
 const getSubtitleLookupBlockMatches = (block,key,preferred) => {
@@ -23373,22 +23401,17 @@ ${userQ}`;
     }, [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
     const [subtitleLookup,setSubtitleLookup]=useState(null);
     const lookupCue=subtitles[currentIndex];
-    const lookupKey=subtitleLookup?.cue===lookupCue ? subtitleLookup?.key || '' : '';
-    useEffect(()=>{
+    const lookupKey=subtitleLookup && subtitleLookup.cue===lookupCue && subtitleLookup.index===currentIndex ? subtitleLookup.key : '';
+    React.useLayoutEffect(()=>{
+        // Playback can replace selected text nodes and emit selectionchange.
+        // A fresh cue must wait for a fresh selection gesture in its subtitle.
+        setSubtitleLookup(null);
         if(!lookupCue)return;
-        const root=subtitleTextRef.current,doc=root?.ownerDocument,win=doc?.defaultView;
-        if(!win)return;
-        let timer;
-        const lookup=()=>{
-            win.clearTimeout(timer);
-            timer=win.setTimeout(()=>{
-                const key=normalizeSubtitleUnicode(readSubtitleLookupSelection(root)).key;
-                if(key)setSubtitleLookup(previous=>previous?.cue===lookupCue && previous.key===key ? previous : {cue:lookupCue,key});
-            },160);
-        };
-        doc.addEventListener('selectionchange',lookup);
-        return ()=>{doc.removeEventListener('selectionchange',lookup);win.clearTimeout(timer);};
-    },[lookupCue]);
+        return installSubtitleLookupSelection(subtitleTextRef.current,key=>{
+            setSubtitleLookup(previous=>previous?.cue===lookupCue && previous.index===currentIndex && previous.key===key ?
+                previous : {cue:lookupCue,index:currentIndex,key});
+        });
+    },[lookupCue,currentIndex]);
     const referenceLookup=useMemo(()=>{
         if(!lookupKey || !embeddedKnowledgeAlignmentIndex.entries.length)return null;
         const ranges=currentSubtitlePresentation?.ranges?.length ? currentSubtitlePresentation.ranges
