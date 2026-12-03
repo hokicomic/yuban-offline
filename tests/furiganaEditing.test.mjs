@@ -42,3 +42,35 @@ test('invalid reading stays editable; valid blur saves; toolbar Enter does not s
 test('blank readings remain hidden until clicked and can be edited at the same hint position',()=>{
  const h=harness({hidden:true});assert.equal(h.find(n=>n.props?.['data-furigana-reading']!==undefined),undefined);h.click(h.find(n=>n.props?.['data-furigana-reveal']!==undefined));h.open();assert.ok(h.input());h.change('ニホンジン');h.key('Enter');assert.match([...h.storage.values()][0],/にほんじん/);
 });
+test('copy omits annotation and hint nodes while preserving base text and line breaks',()=>{
+ const module={exports:{}};
+ new Function('require','module','exports',compiled.outputFiles[0].text)(require,module,module.exports);
+ const {copySelectionWithoutRuby}=module.exports;
+ const text=value=>({nodeType:3,nodeValue:value});
+ const element=(nodeName,...childNodes)=>{
+  const node={nodeName,childNodes};
+  childNodes.forEach(child=>{
+   child.remove=()=>child.replaceWith();
+   child.replaceWith=(...replacement)=>childNodes.splice(childNodes.indexOf(child),1,...replacement);
+  });
+  return node;
+ };
+ const ruby=element('RUBY',element('STRONG',text('今日')),element('RT',text('きょう')));
+ const hint=element('SPAN',text('讀音'));
+ const fragment=element('#document-fragment',element('DIV',ruby,text('は、晴れ。')),element('DIV',hint,text('明日も晴れ。')));
+ fragment.querySelectorAll=selector=>selector==='ruby'?[ruby]:[ruby.childNodes[1],hint];
+ const serialize=node=>node.nodeType===3?node.nodeValue:
+  (node===fragment?'':'<'+node.nodeName.toLowerCase()+'>')+node.childNodes.map(serialize).join('')+
+  (node===fragment?'':'</'+node.nodeName.toLowerCase()+'>');
+ const data=new Map();
+ let prevented=false,copy;
+ const ownerDocument={
+  getSelection:()=>({rangeCount:1,getRangeAt:()=>({cloneContents:()=>fragment})}),
+  createElement:()=>({content:{append:value=>{copy=value;}},get innerHTML(){return serialize(copy);}})
+ };
+ copySelectionWithoutRuby({currentTarget:{ownerDocument,contains:()=>true},
+  clipboardData:{setData:(type,value)=>data.set(type,value)},preventDefault(){prevented=true;}});
+ assert.equal(prevented,true);
+ assert.equal(data.get('text/plain'),'今日は、晴れ。\n明日も晴れ。');
+ assert.equal(data.get('text/html'),'<div><strong>今日</strong>は、晴れ。</div><div>明日も晴れ。</div>');
+});

@@ -20,7 +20,7 @@ import {
     Gauge, Clock, Trophy, Activity, Zap, Wand2, Ear, Ban, Brain, StopCircle, Trash2, Copy
 } from 'lucide-react';
 import {parseRubyDocument,loadJapaneseTokenizer,buildFuriganaReadings} from './furigana.js';
-import {FuriganaView} from './FuriganaView.jsx';
+import {FuriganaView,copySelectionWithoutRuby} from './FuriganaView.jsx';
 import { renderStudyNoteMarkdown, hasStudyNoteMarkdown, studyNoteClipboardToMarkdown, studyNoteClipboardImage, STUDY_NOTE_MARKDOWN_STYLE } from './studyNoteMarkdown.mjs';
 import { createReviewDocument, openReviewSession, reviewHash, getReferenceDecisionCueKey, getReferenceDecisionChangeKey, getReferenceDecisionChoices, findReviewCue, getReviewPlaybackIndices, stepReviewIndex, tickReviewPlayback } from './subtitleReview.js';
 import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, getFsrsPreview, getFsrsStateLabel, getRetrievability, isDue, isFsrsScheduled, normalizeFsrsConfig } from './fsrsScheduler.js';
@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.362 · resolve-repeated-cues-by-context";
+const APP_VERSION = "v5.363 · synchronize-furigana-and-copy";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8970,8 +8970,13 @@ const captureKnowledgeReverseSelection = (container, selection, sourceLines) => 
     return cleanKnowledgeReverseSelection(fragments.join('\n'));
 };
 
-const getKnowledgeReverseReadingView = (next, previous, selecting) =>
-    selecting && previous?.content === next.content ? previous : next;
+const getKnowledgeReverseReadingView = (next, previous, selecting) => {
+    if(!selecting || !previous || previous.content!==next.content)return next;
+    // Keep the active passage stable during selection, but let the reading
+    // checkbox update the document even while a selection is held.
+    return previous.furiganaSettings===next.furiganaSettings
+        ? previous : {...previous,furiganaSettings:next.furiganaSettings};
+};
 
 const installKnowledgeReverseSelectionCapture = (container, sourceLines, onBegin, onSelection) => {
     const doc = container?.ownerDocument, win = doc?.defaultView;
@@ -9580,8 +9585,10 @@ const MarkdownView = ({
             cursor = hitPos + longestLen;
         }
         const result = nodes.length > 0 ? nodes : source;
-        if (knowledgeLinkedNodesCache.size >= 2000) knowledgeLinkedNodesCache.delete(knowledgeLinkedNodesCache.keys().next().value);
-        knowledgeLinkedNodesCache.set(cacheKey, result);
+        if (!furiganaSettings?.enabled) {
+            if (knowledgeLinkedNodesCache.size >= 2000) knowledgeLinkedNodesCache.delete(knowledgeLinkedNodesCache.keys().next().value);
+            knowledgeLinkedNodesCache.set(cacheKey, result);
+        }
         return result;
     };
 
@@ -9785,7 +9792,7 @@ const MarkdownView = ({
     if (!sourceContent) return null;
 
     return (
-        <div style={{ fontSize: `${fontSize}px` }} className="space-y-3 leading-relaxed text-gray-800">
+        <div onCopy={copySelectionWithoutRuby} style={{ fontSize: `${fontSize}px` }} className="space-y-3 leading-relaxed text-gray-800">
             {(() => {
                 let lastTextType = null;
                 return renderSegments.map((seg, i) => {
@@ -11012,7 +11019,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                         <Copy size={Math.max(16,Math.min(22,fontSize*0.65))} aria-hidden="true" />
                     </button>;
     return (
-        <div ref={textRef} aria-label="字幕文字" className="w-full font-bold text-gray-900 leading-snug whitespace-pre-wrap"
+        <div ref={textRef} onCopy={copySelectionWithoutRuby} aria-label="字幕文字" className="w-full font-bold text-gray-900 leading-snug whitespace-pre-wrap"
             style={{ fontSize: `${blankMode ? Math.max(16, fontSize) : fontSize}px` }}>
             {blankMode && subtitle ? (
                 <div ref={containerRef}>

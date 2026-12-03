@@ -73,6 +73,10 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
   const changed={content:'book',activeKnowledgeSubtitleText:'second'};
   assert.equal(api.getKnowledgeReverseReadingView(changed,original,true),original);
   assert.equal(api.getKnowledgeReverseReadingView(changed,original,false),changed);
+  const off={enabled:false};
+  const selected=api.getKnowledgeReverseReadingView({...changed,furiganaSettings:off},{...original,furiganaSettings:{enabled:true}},true);
+  assert.equal(selected.furiganaSettings,off);
+  assert.equal(selected.activeKnowledgeSubtitleText,original.activeKnowledgeSubtitleText);
   const different={content:'new book'};assert.equal(api.getKnowledgeReverseReadingView(different,original,true),different);
  });
  test('selection listener survives multiple captures and retries and cleans up after document changes: '+file,()=>{

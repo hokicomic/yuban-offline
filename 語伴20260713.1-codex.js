@@ -552,6 +552,43 @@ function loadJapaneseTokenizer() {
 }
 
 const rubyKey=text=>{let hash=2166136261;for(const ch of text)hash=Math.imul(hash^ch.codePointAt(0),16777619);return (hash>>>0).toString(16)+':'+text.length;};
+
+// Copy selected base text and preserve line breaks and inline formatting.
+// Work on a detached copy so the visible annotations and selection stay put.
+const copySelectionWithoutRuby = event => {
+ const root=event.currentTarget,doc=root.ownerDocument;
+ if(event.defaultPrevented || !event.clipboardData || event.target?.closest?.('input,textarea,[contenteditable="true"]'))return;
+ const selection=doc.getSelection?.();
+ if(!selection?.rangeCount || selection.isCollapsed)return;
+ const range=selection.getRangeAt(0);
+ if(!root.contains(range.commonAncestorContainer))return;
+ const fragment=range.cloneContents();
+ const annotations=fragment.querySelectorAll('rt,rp,rtc,[data-furigana-copy-ignore]');
+ if(!annotations.length)return;
+ annotations.forEach(node=>node.remove());
+ fragment.querySelectorAll('ruby').forEach(node=>node.replaceWith(...node.childNodes));
+ const blocks=/^(?:DIV|P|SECTION|LI|TR|H[1-6]|BLOCKQUOTE|PRE)$/u;
+ let plain='',lineBreak=false;
+ const read=node=>{
+  if(node.nodeType===3 && node.nodeValue){
+   if(lineBreak && plain && !plain.endsWith('\n'))plain+='\n';
+   plain+=node.nodeValue;
+   lineBreak=false;
+   return;
+  }
+  if(node.nodeName==='BR'){plain+='\n';lineBreak=false;return;}
+  if(blocks.test(node.nodeName))lineBreak=true;
+  node.childNodes.forEach(read);
+  if(blocks.test(node.nodeName))lineBreak=true;
+ };
+ read(fragment);
+ const template=doc.createElement('template');
+ template.content.append(fragment);
+ event.clipboardData.setData('text/plain',plain);
+ event.clipboardData.setData('text/html',template.innerHTML);
+ event.preventDefault();
+};
+
 const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset=0, referenceRanges=null,renderText=(value)=>value}) => {
  const source=String(text || ''),originalDocument=settings?.document || {text:'',annotations:[]};
  const documentData=useMemo(()=>{
@@ -600,7 +637,7 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
   catch(_){setError('更正未保存，請確認瀏覽器可使用本機儲存');}
  };
  if(!/\p{Script=Han}/u.test(source))return hidden?null:renderText(source,0);
- if(!active)return hidden?<button type="button" data-furigana-reveal onPointerDown={event=>event.preventDefault()} onClick={event=>{event.stopPropagation();setRevealed(revealKey);}} aria-label="點擊顯示本格讀音" className="text-slate-500" style={{fontSize:'0.45em',lineHeight:1}}>讀音</button>:source;
+ if(!active)return hidden?<button type="button" data-furigana-reveal data-furigana-copy-ignore onPointerDown={event=>event.preventDefault()} onClick={event=>{event.stopPropagation();setRevealed(revealKey);}} aria-label="點擊顯示本格讀音" className="text-slate-500" style={{fontSize:'0.45em',lineHeight:1}}>讀音</button>:source;
  const unknown=[...source.matchAll(/[\p{Script=Han}々]+/gu)].filter(match=>!readings.some(item=>match.index<item.end && match.index+match[0].length>item.start));
  const unknownItems=(!needsDictionary || tokenizer || error)?unknown.map(match=>({start:match.index,end:match.index+match[0].length,base:match[0],reading:'',source:'manual'})):[];
  const readingControl=item=>editing?.start===item.start?<span data-furigana-editor style={{position:'relative',display:'inline-block',fontSize:'inherit',lineHeight:1.15}} onClick={event=>event.stopPropagation()} onKeyDown={event=>{
@@ -624,7 +661,7 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
   nodes.push(<ruby key={item.start} data-furigana-source={item.source} style={{rubyPosition:'over',rubyAlign:'center'}}><span style={{display:'ruby-base'}}>{renderText(item.base,item.start)}</span><rt style={{textAlign:'center',fontSize:'0.5em',fontWeight:400,lineHeight:1.15}}>{readingControl(item)}</rt></ruby>);cursor=item.end;
  }
  if(cursor<source.length)nodes.push(renderText(source.slice(cursor),cursor));
- return <span ref={host} data-furigana-view style={{lineHeight:1.9}}>
+ return <span ref={host} data-furigana-view data-furigana-copy-ignore={hidden || undefined} style={{lineHeight:1.9}}>
   {hidden?<span style={{fontSize:'0.55em',fontWeight:400}}>{readings.length?readings.map(item=><React.Fragment key={item.start}>{readingControl(item)}{' '}</React.Fragment>):unknownItems.length?readingControl(unknownItems[0]):tokenizer?'讀音未收錄':'讀音載入中…'}</span>:nodes}
   {error && !editing && <span role="status" style={{fontSize:'0.5em'}}>{error}</span>}
   {storageError && <span role="status" style={{fontSize:'0.5em'}}>{storageError}</span>}
@@ -917,7 +954,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.362 · resolve-repeated-cues-by-context";
+const APP_VERSION = "v5.363 · synchronize-furigana-and-copy";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -9854,8 +9891,13 @@ const captureKnowledgeReverseSelection = (container, selection, sourceLines) => 
     return cleanKnowledgeReverseSelection(fragments.join('\n'));
 };
 
-const getKnowledgeReverseReadingView = (next, previous, selecting) =>
-    selecting && previous?.content === next.content ? previous : next;
+const getKnowledgeReverseReadingView = (next, previous, selecting) => {
+    if(!selecting || !previous || previous.content!==next.content)return next;
+    // Keep the active passage stable during selection, but let the reading
+    // checkbox update the document even while a selection is held.
+    return previous.furiganaSettings===next.furiganaSettings
+        ? previous : {...previous,furiganaSettings:next.furiganaSettings};
+};
 
 const installKnowledgeReverseSelectionCapture = (container, sourceLines, onBegin, onSelection) => {
     const doc = container?.ownerDocument, win = doc?.defaultView;
@@ -10464,8 +10506,10 @@ const MarkdownView = ({
             cursor = hitPos + longestLen;
         }
         const result = nodes.length > 0 ? nodes : source;
-        if (knowledgeLinkedNodesCache.size >= 2000) knowledgeLinkedNodesCache.delete(knowledgeLinkedNodesCache.keys().next().value);
-        knowledgeLinkedNodesCache.set(cacheKey, result);
+        if (!furiganaSettings?.enabled) {
+            if (knowledgeLinkedNodesCache.size >= 2000) knowledgeLinkedNodesCache.delete(knowledgeLinkedNodesCache.keys().next().value);
+            knowledgeLinkedNodesCache.set(cacheKey, result);
+        }
         return result;
     };
 
@@ -10669,7 +10713,7 @@ const MarkdownView = ({
     if (!sourceContent) return null;
 
     return (
-        <div style={{ fontSize: `${fontSize}px` }} className="space-y-3 leading-relaxed text-gray-800">
+        <div onCopy={copySelectionWithoutRuby} style={{ fontSize: `${fontSize}px` }} className="space-y-3 leading-relaxed text-gray-800">
             {(() => {
                 let lastTextType = null;
                 return renderSegments.map((seg, i) => {
@@ -11896,7 +11940,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                         <Copy size={Math.max(16,Math.min(22,fontSize*0.65))} aria-hidden="true" />
                     </button>;
     return (
-        <div ref={textRef} aria-label="字幕文字" className="w-full font-bold text-gray-900 leading-snug whitespace-pre-wrap"
+        <div onCopy={copySelectionWithoutRuby} ref={textRef} aria-label="字幕文字" className="w-full font-bold text-gray-900 leading-snug whitespace-pre-wrap"
             style={{ fontSize: `${blankMode ? Math.max(16, fontSize) : fontSize}px` }}>
             {blankMode && subtitle ? (
                 <div ref={containerRef}>
