@@ -16,6 +16,33 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
     const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
+    test('seeking directly to a repeated cue uses a wider two-sided context: '+file,()=>{
+        for(const [question,lead,anchor,repeat,stop] of [
+            ['わたしは何ですか','わたしは人ではありません','わたしは食べ物です','わたしはイチゴです','。'],
+            ['Yes','We have checked the schedule','The bus arrives at noon','We can take the train instead','.'],
+            ['نعم','سوف نغادر في الصباح','علينا حزم الحقائب الآن','سنذهب إلى المدرسة أولاً','.'],
+        ]) {
+            const texts=[question,question,lead,anchor,question,repeat];
+            const cues=texts.map((text,i)=>({text:text+(i?stop:''),start:i*3,end:(i+1)*3}));
+            const ref=texts.map((text,i)=>text+(i?stop:'')).join('\n\n');
+            // Each seek starts cold and is given a stale hint from the other end of the text.
+            for(const [index,line] of [[4,9],[1,3],[0,1]]){
+                const result=resolver(ref).resolveInTimeline(cues,index,{sourceLine:index>2?1:9,sequential:false});
+                assert.equal(result.aligned,true,JSON.stringify(result));
+                assert.equal(result.ranges[0].sourceLine,line);
+                assert.equal(result.text,texts[index]+(index?stop:''));
+            }
+        }
+    });
+    test('playback onset breaks a supported tie at the beginning of the document only: '+file,()=>{
+        const question={start:0,end:2,text:'Ready now?'};
+        const answer={start:2,end:4,text:'We are ready now.'};
+        const section=[question.text,answer.text].join('\n\n');
+        const ref=section+'\n\nThe speaker checks the timer.\n\n'+section;
+        assert.equal(resolver(ref).resolveInTimeline([question,answer],0).ranges[0].sourceLine,1);
+        assert.match(resolver(ref).resolveInTimeline([{...question,start:15,end:17},{...answer,start:17,end:19}],0).reason,/^ambiguous/);
+        assert.match(resolver(ref).resolveInTimeline([question],0).reason,/^ambiguous/);
+    });
     test('short sentence suffixes can restore a missing first word on confirmation: ' + file, () => {
         for (const [reference,raw,missing] of [
             ['Bloggers are saturating the globe.', 'are saturating the globe.', 'Bloggers'],

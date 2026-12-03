@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.361 · verify-variant-sentence-endings";
+const APP_VERSION = "v5.362 · resolve-repeated-cues-by-context";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7822,10 +7822,10 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         }
         return ranges.map(range=>({...range,text:lineTexts.get(range.sourceLine).slice(range.start,range.end)}));
     };
-    return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false,throughDocumentEnd=false}={})=>{
+    return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false,throughDocumentEnd=false,allowShort=false}={})=>{
         const query=normalize(raw,profile?.cueReadings.get(raw)).key;
         const queryLength=Array.from(query).length;
-        if(!query || (queryLength<4 && !after.length && !before.length))return {reason:'short_without_adjacent_context'};
+        if(!query || (queryLength<4 && !after.length && !before.length && !allowShort))return {reason:'short_without_adjacent_context'};
         const shortReading=Boolean(profile && queryLength<12);
         if(shortReading && Array.from(normalizeSubtitleUnicode(raw).key).length<4)return {reason:'insufficient_reading_context'};
         let afterIndex=after.length?boundary(after.at(-1),true):-1,beforeIndex=before.length?boundary(before[0],false):-1;
@@ -8483,7 +8483,73 @@ const createSubtitleReferenceResolver = searchIndex => {
             edit:{start:at,end:at,text:prefix,from:'',to:missingText,kind:'omission'}
         }]};
     };
-    return { resolve, resolveFollowing, resolveWithNeighbours, tokenCount: tokens.length, hasHighlight };
+    const timelinePositions = new Map();
+    const exactPositions = cue => {
+        const raw=String(cue?.text || '');
+        if(timelinePositions.has(raw))return timelinePositions.get(raw);
+        unicodeResolver ||= createUnicodeSubtitleReferenceResolver({...searchIndex,readingProfile:null});
+        const match=unicodeResolver(raw,{exactOnly:true,allowShort:true});
+        const positions=match.candidatesTruncated ? [] : match.candidates || (match.aligned ? [match] : []);
+        if(timelinePositions.size>=256)timelinePositions.delete(timelinePositions.keys().next().value);
+        timelinePositions.set(raw,positions);
+        return positions;
+    };
+    const adjacent = (left,right) => {
+        const end=left?.ranges.at(-1),start=right?.ranges[0];
+        if(!end || !start || start.sourceLine<end.sourceLine || start.sourceLine-end.sourceLine>4)return false;
+        if(start.sourceLine===end.sourceLine && start.start<end.end)return false;
+        for(let line=end.sourceLine;line<=start.sourceLine;line++){
+            const gap=(lineTexts.get(line) || '').slice(line===end.sourceLine?end.end:0,line===start.sourceLine?start.start:undefined);
+            if(normalizeSubtitleUnicode(gap).key)return false;
+        }
+        return true;
+    };
+    const resolveInTimeline = (cues,index,options={}) => {
+        const cue=cues[index];
+        const local=resolveWithNeighbours(cue,cues[index-1],cues[index+1],options);
+        if(!cue || (local.aligned && resolve(cue).aligned))return local;
+        const origins=exactPositions(cue);
+        if(origins.length<2)return local;
+
+        // Seek independently of the former playhead. Walk adjacent cues on
+        // both sides; a repeated neighbour can lead to a distinctive one.
+        const extend = (origin,direction) => {
+            let last=origin,count=0,neighbour;
+            for(let step=1;step<=5;step++){
+                const other=cues[index+step*direction];
+                if(!other)break;
+                const matches=exactPositions(other).filter(candidate=>
+                    direction<0 ? adjacent(candidate,last) : adjacent(last,candidate));
+                if(matches.length!==1)break;
+                last=matches[0];
+                neighbour ||= last;
+                count++;
+            }
+            return {count,neighbour};
+        };
+        const ranked=origins.map(origin=>{
+            const left=extend(origin,-1), right=extend(origin,1);
+            return {origin,left,right,score:left.count+right.count};
+        });
+        const bestScore=Math.max(...ranked.map(item=>item.score));
+        const best=ranked.filter(item=>item.score===bestScore);
+        let selected=best.length===1 ? best[0] : null;
+        if(best.length>1 && index===0 && cue.start<=0.5 && bestScore>0){
+            const firstEntry=searchIndex.entries.find(entry=>normalizeSubtitleUnicode(entry.raw).key);
+            selected=best.find(item=>{
+                const range=item.origin.ranges[0];
+                return range.sourceLine===firstEntry?.sourceLine &&
+                    !normalizeSubtitleUnicode(firstEntry.raw.slice(0,range.start)).key;
+            });
+        }
+        if(!bestScore || !selected)return options.sequential ? local : resolveWithNeighbours(cue,cues[index-1],cues[index+1]);
+        const {left,right}=selected,raw=String(cue.text || '');
+        const matched=unicodeResolver(raw,{
+            exactOnly:true,after:left.neighbour?.ranges || [],before:right.neighbour?.ranges || []
+        });
+        return matched.aligned ? {raw,...matched} : local;
+    };
+    return { resolve, resolveFollowing, resolveWithNeighbours, resolveInTimeline, tokenCount: tokens.length, hasHighlight };
 };
 const applySubtitleReferenceBoundaryAcceptance = (projection, accepted) => {
     if (!(projection?.trusted || projection?.aligned) || !accepted?.size) return projection;
@@ -22205,7 +22271,7 @@ ${userQ}`;
         let live=true;
         const cue=subtitles[currentIndex];
         if(topPanelMode!=='document' || isVideoMasked || !cue || !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.text) || !embeddedKnowledgeText || embeddedKnowledgeLoading || embeddedKnowledgeError)return;
-        if(subtitleLiteralResolver.resolveWithNeighbours(cue,subtitles[currentIndex-1],subtitles[currentIndex+1]).aligned)return;
+        if(subtitleLiteralResolver.resolveInTimeline(subtitles,currentIndex).aligned)return;
         if(subtitleReadingCache.current.document!==embeddedRubyDocument)subtitleReadingCache.current={document:embeddedRubyDocument,profiles:new Map()};
         const cache=subtitleReadingCache.current.profiles;
         if(cache.has(subtitleReadingKey)){setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile:cache.get(subtitleReadingKey)});return;}
@@ -22217,7 +22283,7 @@ ${userQ}`;
                 setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile});
             }).catch(()=>{if(live)setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile:null});});
         return ()=>{live=false;};
-    },[subtitleLiteralResolver,subtitleReadingKey,embeddedRubyDocument,topPanelMode,isVideoMasked,embeddedKnowledgeLoading,embeddedKnowledgeError]);
+    },[subtitleLiteralResolver,subtitleReadingKey,subtitles,currentIndex,embeddedRubyDocument,topPanelMode,isVideoMasked,embeddedKnowledgeLoading,embeddedKnowledgeError]);
     const subtitleReferenceResolver = useMemo(() => subtitleReadingState?.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && subtitleReadingState.profile
         ? createSubtitleReferenceResolver({...embeddedKnowledgeAlignmentIndex,readingProfile:subtitleReadingState.profile}) : subtitleLiteralResolver,
     [subtitleLiteralResolver,subtitleReadingState,embeddedRubyDocument,subtitleReadingKey,embeddedKnowledgeAlignmentIndex]);
@@ -22236,7 +22302,7 @@ ${userQ}`;
         // Text changes before the deferred document follower resets its cursor.
         // Its old line numbers have no meaning in the new reference document.
         const sameDocument = progress.documentText === embeddedKnowledgeText;
-        return subtitleReferenceResolver.resolveWithNeighbours(subtitles[currentIndex], subtitles[currentIndex - 1], subtitles[currentIndex + 1], {
+        return subtitleReferenceResolver.resolveInTimeline(subtitles,currentIndex, {
             sourceLine: sameDocument ? progress.maxSourceLine : -1,
             // The current cue can span several lines. Its own ending is not
             // a forward-search boundary when the view re-renders that cue.
