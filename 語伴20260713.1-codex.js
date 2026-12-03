@@ -954,7 +954,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.364 · selected-subtitle-lookup";
+const APP_VERSION = "v5.365 · study-note-match-navigation";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10033,16 +10033,21 @@ const getKnowledgeVerifiedHighlightRanges = (source,subtitleText,verified) => {
     return findKnowledgePreciseSubtitleRanges(source,subtitleText);
 };
 
-const findSubtitleLookupRange = (text,key,preferred) => {
-    if(!key)return null;
+function* iterateSubtitleLookupRanges(text,key) {
+    if(!key)return;
     const normalized=normalizeSubtitleUnicode(text);
-    if(!normalized.key.includes(key))return null;
+    if(!normalized.key.includes(key))return;
     const slots=normalized.units.flatMap(unit=>Array(unit.key.length).fill(unit));
-    let first=null;
     for(let at=normalized.key.indexOf(key);at>=0;at=normalized.key.indexOf(key,at+1)){
         const start=slots[at],end=slots[at+key.length-1];
         if(slots[at-1]===start || slots[at+key.length]===end)continue;
-        const range={start:start.start,end:end.end};
+        yield {start:start.start,end:end.end};
+    }
+}
+
+const findSubtitleLookupRange = (text,key,preferred) => {
+    let first=null;
+    for(const range of iterateSubtitleLookupRanges(text,key)){
         if(preferred && range.start>=preferred.start && range.end<=preferred.end)return range;
         first ||= range;
         if(!preferred)break;
@@ -10077,38 +10082,52 @@ const readSubtitleLookupSelection = root => {
     return fragment.textContent.trim();
 };
 
-const revealSubtitleLookup = (scrollBox,blocks,key,highlightName,preferred) => {
-    const doc=scrollBox?.ownerDocument,win=doc?.defaultView;
-    if(!win || !key)return ()=>{};
+const getSubtitleLookupBlockMatches = (block,key,preferred) => {
+    const doc=block.ownerDocument,walker=doc.createTreeWalker(block,4);
+    const nodes=[];
+    let value='',node;
+    while((node=walker.nextNode())){
+        if(node.parentElement?.closest('rt,rp,rtc,[data-furigana-copy-ignore],[aria-hidden="true"]'))continue;
+        nodes.push({node,start:value.length});
+        value+=node.nodeValue;
+    }
+    const ranges=preferred ? [findSubtitleLookupRange(value,key,preferred)].filter(Boolean) : [...iterateSubtitleLookupRanges(value,key)];
+    return ranges.flatMap(match=>{
+        const first=nodes.findLast(item=>item.start<=match.start);
+        const last=nodes.findLast(item=>item.start<match.end);
+        if(!first || !last)return [];
+        const range=doc.createRange();
+        range.setStart(first.node,match.start-first.start);
+        range.setEnd(last.node,match.end-last.start);
+        return [{block,range}];
+    });
+};
+
+const collectStudyNoteLookupMatches = (reader,key) => {
+    if(!reader)return [];
+    const blocks=[...reader.querySelectorAll(STUDY_NOTE_READING_BLOCKS)];
+    const matches=(blocks.length ? blocks : [reader]).flatMap(block=>getSubtitleLookupBlockMatches(block,key));
+    // A Markdown list item may contain a paragraph that yielded the same range.
+    matches.sort((a,b)=>a.range.compareBoundaryPoints(0,b.range)||a.range.compareBoundaryPoints(2,b.range));
+    return matches.filter(({range},i)=>!i || range.compareBoundaryPoints(0,matches[i-1].range)!==0 ||
+        range.compareBoundaryPoints(2,matches[i-1].range)!==0);
+};
+
+const showSubtitleLookupMatch = (scrollBox,match,highlightName) => {
+    const win=scrollBox.ownerDocument.defaultView;
+    const {block,range}=match;
     const frame=win.requestAnimationFrame(()=>{
-        for(const block of blocks()){
-            const walker=doc.createTreeWalker(block,4);
-            const nodes=[];
-            let value='',node;
-            while((node=walker.nextNode())){
-                if(node.parentElement?.closest('rt,rp,rtc,[data-furigana-copy-ignore],[aria-hidden="true"]'))continue;
-                nodes.push({node,start:value.length});
-                value+=node.nodeValue;
-            }
-            const match=findSubtitleLookupRange(value,key,preferred);
-            if(!match)continue;
-            const first=nodes.findLast(item=>item.start<=match.start);
-            const last=nodes.findLast(item=>item.start<match.end);
-            if(!first || !last)continue;
-            const range=doc.createRange();
-            range.setStart(first.node,match.start-first.start);
-            range.setEnd(last.node,match.end-last.start);
-            if(win.CSS?.highlights && win.Highlight)win.CSS.highlights.set(highlightName,new win.Highlight(range));
-            else block.dataset.subtitleLookupMatch=highlightName;
+        if(win.CSS?.highlights && win.Highlight)win.CSS.highlights.set(highlightName,new win.Highlight(range));
+        else block.dataset.subtitleLookupMatch=highlightName;
+        if(typeof range.getBoundingClientRect==='function'){
             const rect=range.getBoundingClientRect(),box=scrollBox.getBoundingClientRect();
             scrollBox.scrollTo({top:Math.max(0,scrollBox.scrollTop+rect.top-box.top-box.height*.3),behavior:'auto'});
-            break;
         }
     });
     return ()=>{
         win.cancelAnimationFrame(frame);
         win.CSS?.highlights?.delete(highlightName);
-        scrollBox.querySelectorAll(`[data-subtitle-lookup-match="${highlightName}"]`).forEach(node=>delete node.dataset.subtitleLookupMatch);
+        if(block.dataset.subtitleLookupMatch===highlightName)delete block.dataset.subtitleLookupMatch;
     };
 };
 
@@ -12405,6 +12424,8 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
     const editing=mode==='edit' || !note.text, busy=!loaded || saving || importing;
     // Keep the rendered block nodes stable during playback and viewport updates.
     const preview=useMemo(()=>({__html:open && !editing ? renderStudyNoteMarkdown(note.text) : ''}),[open,editing,note.text]);
+    const [noteLookup,setNoteLookup]=useState(null);
+    const lookupResults=noteLookup?.key===lookupKey ? noteLookup : null;
     const flushReadingPosition=useCallback(()=>{
         const pending=pendingReading.current;
         if(!pending)return;
@@ -12438,11 +12459,16 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
         };
     },[loaded,open,editing,preview,flushReadingPosition]);
     React.useLayoutEffect(()=>{
-        if(!loaded || !open || !lookupKey)return;
+        if(!loaded || !open || !lookupKey){setNoteLookup(null);return;}
+        const matches=editing ? [...iterateSubtitleLookupRanges(note.text,lookupKey)] : collectStudyNoteLookupMatches(readerRef.current,lookupKey);
+        setNoteLookup(previous=>({key:lookupKey,matches,index:previous?.key===lookupKey ? Math.min(previous.index,Math.max(0,matches.length-1)) : 0}));
+    },[loaded,open,editing,preview,note.text,lookupKey]);
+    React.useLayoutEffect(()=>{
+        if(!loaded || !open || !lookupResults?.matches.length)return;
+        const match=lookupResults.matches[lookupResults.index];
         if(editing){
             const editor=editorRef.current;
-            const match=findSubtitleLookupRange(note.text,lookupKey);
-            if(match && editor && editor.ownerDocument.activeElement!==editor){
+            if(!match.range && editor && editor.ownerDocument.activeElement!==editor){
                 editor.setSelectionRange(match.start,match.end);
                 const lineHeight=parseFloat(editor.ownerDocument.defaultView.getComputedStyle(editor).lineHeight);
                 editor.scrollTop=note.text.slice(0,match.start).split('\n').length * (lineHeight || 24) - editor.clientHeight*.3;
@@ -12450,11 +12476,12 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
             return;
         }
         const reader=readerRef.current;
-        return revealSubtitleLookup(reader,()=>{
-            const blocks=Array.from(reader.querySelectorAll(STUDY_NOTE_READING_BLOCKS));
-            return blocks.length ? blocks : [reader];
-        },lookupKey,'subtitle-note-lookup');
-    },[loaded,open,editing,preview,note.text,lookupKey]);
+        if(reader && match.range)return showSubtitleLookupMatch(reader,match,'subtitle-note-lookup');
+    },[loaded,open,editing,note.text,lookupResults]);
+    const stepLookup=(direction)=>setNoteLookup(previous=>{
+        const count=previous?.matches.length || 0;
+        return count>1 ? {...previous,index:(previous.index+direction+count)%count} : previous;
+    });
     const rememberReadingPosition=event=>{
         const reader=event.currentTarget,layout=readerLayout.current;
         if(layout?.reader!==reader || layout.restoredTop===reader.scrollTop ||
@@ -12477,6 +12504,14 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
             <label className="cursor-pointer rounded border border-slate-300 px-2 py-1 focus-within:ring-2 focus-within:ring-blue-500">
                 匯入筆記<input type="file" accept=".md,.markdown,.txt,text/markdown,text/plain" className="sr-only" disabled={busy} onChange={importFile} />
             </label>
+            {lookupKey && lookupResults && <div role="group" aria-label="筆記搜尋結果" className="flex items-center gap-1 whitespace-nowrap">
+                <button type="button" disabled={lookupResults.matches.length<2} onClick={()=>stepLookup(-1)}
+                    className="rounded border border-slate-300 px-1.5 py-1 disabled:opacity-45">上一筆</button>
+                <span role="status" aria-live="polite" className="min-w-8 text-center tabular-nums">{lookupResults.matches.length ?
+                    `${lookupResults.index+1} / ${lookupResults.matches.length}` : '0 筆'}</span>
+                <button type="button" disabled={lookupResults.matches.length<2} onClick={()=>stepLookup(1)}
+                    className="rounded border border-slate-300 px-1.5 py-1 disabled:opacity-45">下一筆</button>
+            </div>}
         </div>
         {editing ? <textarea ref={editorRef} aria-label="筆記內容" value={note.text} readOnly={busy} rows={5} dir="auto" onPaste={pasteFormatted}
             onChange={event=>{setMode('edit');changeText(event.target.value,'草稿已保留於此瀏覽器。');}}
@@ -23370,8 +23405,9 @@ ${userQ}`;
     React.useLayoutEffect(()=>{
         if(!referenceLookup || isVideoMasked || topPanelMode!=='document')return;
         const container=embeddedKnowledgeContentRef.current;
-        return revealSubtitleLookup(container,()=>container.querySelectorAll(`[data-knowledge-source-line="${referenceLookup.sourceLine}"] > :first-child`),
-            lookupKey,'subtitle-reference-lookup',referenceLookup);
+        const block=container?.querySelector(`[data-knowledge-source-line="${referenceLookup.sourceLine}"] > :first-child`);
+        const match=block && getSubtitleLookupBlockMatches(block,lookupKey,referenceLookup)[0];
+        if(match)return showSubtitleLookupMatch(container,match,'subtitle-reference-lookup');
     },[referenceLookup,lookupKey,topPanelMode,isVideoMasked,showFurigana]);
     const saveReferenceChoices = (cue,choices) => {
         if (!cue || !choices.length) return;

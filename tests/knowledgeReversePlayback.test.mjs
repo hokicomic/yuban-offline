@@ -7,7 +7,37 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
  const marker=source.split('\n').find(line=>line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
  const helpers=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='))+
   source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
- const api=vm.runInNewContext(marker+'\n'+helpers+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture,findSubtitleLookupRange,findSubtitleReferenceLookup,readSubtitleLookupSelection,normalizeSubtitleUnicode})');
+ const readingBlocks=source.split('\n').find(line=>line.startsWith('const STUDY_NOTE_READING_BLOCKS='));
+ const api=vm.runInNewContext(marker+'\n'+helpers+'\n'+readingBlocks+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture,findSubtitleLookupRange,findSubtitleReferenceLookup,readSubtitleLookupSelection,normalizeSubtitleUnicode,collectStudyNoteLookupMatches})');
+ test('note navigation finds every visible occurrence, deduplicates nested blocks and wraps both ways: '+file,()=>{
+  const nodes=[
+   {nodeValue:'今日と今日',order:0},
+   {nodeValue:'振假名內的今日',order:1,parentElement:{closest:()=>({})}},
+   {nodeValue:'今日',order:2}
+  ];
+  const doc={
+   createTreeWalker:block=>{let i=0;return {nextNode:()=>block.nodes[i++] || null};},
+   createRange:()=>({
+    setStart(node,offset){this.from=node.order*100+offset;},
+    setEnd(node,offset){this.to=node.order*100+offset;},
+    compareBoundaryPoints(how,other){return how===0?this.from-other.from:this.to-other.to;}
+   })
+  };
+  const paragraph={ownerDocument:doc,nodes:nodes.slice(0,2)};
+  const listItem={...paragraph};
+  const second={ownerDocument:doc,nodes:[nodes[2]]};
+  const reader={querySelectorAll:()=>[listItem,paragraph,second]};
+  const matches=api.collectStudyNoteLookupMatches(reader,api.normalizeSubtitleUnicode('今日').key);
+  assert.deepEqual(Array.from(matches,match=>match.range.from),[0,3,200]);
+  const stepCode=source.slice(source.indexOf('    const stepLookup='),source.indexOf('    const rememberReadingPosition='));
+  let state={matches,index:0};
+  const step=vm.runInNewContext(stepCode+'\nstepLookup',{setNoteLookup:fn=>{state=fn(state);}});
+  step(-1);assert.equal(state.index,2);
+  step(1);assert.equal(state.index,0);
+  step(1);assert.equal(state.index,1);
+  state={matches:[],index:0};
+  step(1);assert.equal(state.index,0);
+ });
  test('selected subtitle text locates the corresponding occurrence and preserves Unicode offsets: '+file,()=>{
   for(const [query,actual] of [['CAFÉ','Cafe\u0301'],['何ですか','何ですか'],['المدرسة','المدرسة']]){
    const key=api.normalizeSubtitleUnicode(query).key;
