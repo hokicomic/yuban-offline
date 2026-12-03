@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.363 · synchronize-furigana-and-copy";
+const APP_VERSION = "v5.364 · selected-subtitle-lookup";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -9112,6 +9112,85 @@ const getKnowledgeVerifiedHighlightRanges = (source,subtitleText,verified) => {
     return findKnowledgePreciseSubtitleRanges(source,subtitleText);
 };
 
+const findSubtitleLookupRange = (text,key,preferred) => {
+    if(!key)return null;
+    const normalized=normalizeSubtitleUnicode(text);
+    if(!normalized.key.includes(key))return null;
+    const slots=normalized.units.flatMap(unit=>Array(unit.key.length).fill(unit));
+    let first=null;
+    for(let at=normalized.key.indexOf(key);at>=0;at=normalized.key.indexOf(key,at+1)){
+        const start=slots[at],end=slots[at+key.length-1];
+        if(slots[at-1]===start || slots[at+key.length]===end)continue;
+        const range={start:start.start,end:end.end};
+        if(preferred && range.start>=preferred.start && range.end<=preferred.end)return range;
+        first ||= range;
+        if(!preferred)break;
+    }
+    return first;
+};
+
+const findSubtitleReferenceLookup = (entries,key,activeRanges) => {
+    if(!key)return null;
+    const anchor=activeRanges[0]?.sourceLine;
+    const active=new Map(activeRanges.map(range=>[range.sourceLine,range]));
+    let best=null,bestDistance=Infinity;
+    for(const entry of entries){
+        const preferred=active.get(entry.sourceLine);
+        const range=findSubtitleLookupRange(entry.raw,key,preferred);
+        if(!range)continue;
+        if(preferred && range.start>=preferred.start && range.end<=preferred.end)return {sourceLine:entry.sourceLine,...range};
+        const distance=anchor===undefined ? 0 : Math.abs(entry.sourceLine-anchor);
+        if(distance<bestDistance){bestDistance=distance;best={sourceLine:entry.sourceLine,...range};}
+    }
+    return best;
+};
+
+const readSubtitleLookupSelection = root => {
+    const selection=root?.ownerDocument.getSelection?.();
+    if(!selection?.rangeCount || selection.isCollapsed)return '';
+    const range=selection.getRangeAt(0);
+    if(!root.contains(range.commonAncestorContainer))return '';
+    const fragment=range.cloneContents();
+    if(fragment.querySelector('input,textarea'))return '';
+    fragment.querySelectorAll('rt,rp,rtc,[data-furigana-copy-ignore],[aria-hidden="true"]').forEach(node=>node.remove());
+    return fragment.textContent.trim();
+};
+
+const revealSubtitleLookup = (scrollBox,blocks,key,highlightName,preferred) => {
+    const doc=scrollBox?.ownerDocument,win=doc?.defaultView;
+    if(!win || !key)return ()=>{};
+    const frame=win.requestAnimationFrame(()=>{
+        for(const block of blocks()){
+            const walker=doc.createTreeWalker(block,4);
+            const nodes=[];
+            let value='',node;
+            while((node=walker.nextNode())){
+                if(node.parentElement?.closest('rt,rp,rtc,[data-furigana-copy-ignore],[aria-hidden="true"]'))continue;
+                nodes.push({node,start:value.length});
+                value+=node.nodeValue;
+            }
+            const match=findSubtitleLookupRange(value,key,preferred);
+            if(!match)continue;
+            const first=nodes.findLast(item=>item.start<=match.start);
+            const last=nodes.findLast(item=>item.start<match.end);
+            if(!first || !last)continue;
+            const range=doc.createRange();
+            range.setStart(first.node,match.start-first.start);
+            range.setEnd(last.node,match.end-last.start);
+            if(win.CSS?.highlights && win.Highlight)win.CSS.highlights.set(highlightName,new win.Highlight(range));
+            else block.dataset.subtitleLookupMatch=highlightName;
+            const rect=range.getBoundingClientRect(),box=scrollBox.getBoundingClientRect();
+            scrollBox.scrollTo({top:Math.max(0,scrollBox.scrollTop+rect.top-box.top-box.height*.3),behavior:'auto'});
+            break;
+        }
+    });
+    return ()=>{
+        win.cancelAnimationFrame(frame);
+        win.CSS?.highlights?.delete(highlightName);
+        scrollBox.querySelectorAll(`[data-subtitle-lookup-match="${highlightName}"]`).forEach(node=>delete node.dataset.subtitleLookupMatch);
+    };
+};
+
 const MarkdownView = ({
     content,
     fontSize = 16,
@@ -9128,7 +9207,8 @@ const MarkdownView = ({
     manualKnowledgeAnchorMode = false,
     onKnowledgeSourceLineConfirm = null,
     onActiveKnowledgeTermsChange = null,
-    furiganaSettings = null
+    furiganaSettings = null,
+    lookupSourceLine = null
 }) => {
     const subtitleForSourceLine = line => activeKnowledgeLineTexts.find(range => range.sourceLine === line)?.text || activeKnowledgeSubtitleText;
     const sourceContent = typeof content === 'string' ? content : '';
@@ -9698,11 +9778,11 @@ const MarkdownView = ({
             : [];
         const shouldWindow = treatWholeDocumentAsOriginal && !manualKnowledgeAnchorMode && segments.length > 900;
         if (!shouldWindow) return segments;
-        const anchor = activeLines.length ? Math.min(...activeLines) : 0;
+        const anchor = lookupSourceLine ?? (activeLines.length ? Math.min(...activeLines) : 0);
         const start = Math.max(0, anchor - 100);
         const end = anchor + 240;
         return segments.filter((segment) => Number.isFinite(segment?.sourceLine) && segment.sourceLine >= start && segment.sourceLine <= end);
-    }, [segments, activeKnowledgeSourceLines, treatWholeDocumentAsOriginal, manualKnowledgeAnchorMode]);
+    }, [segments, activeKnowledgeSourceLines, treatWholeDocumentAsOriginal, manualKnowledgeAnchorMode, lookupSourceLine]);
 
     // The clickable knowledge links in the active source sentence should also
     // drive an already-open knowledge preview.  This intentionally reports
@@ -11307,7 +11387,7 @@ const restoreStudyNoteReadingPosition = (reader,blocks,saved) => {
     reader.scrollTop+=rect.top-reader.getBoundingClientRect().top-reader.clientTop+rect.height*relative;
 };
 
-const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDownload}) => {
+const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDownload,lookupKey}) => {
     const storageKey='yuban-study-note:'+identity;
     const readingKey='yuban-study-note-reading-v1:'+identity;
     const editorRef=useRef(null), mounted=useRef(false);
@@ -11436,6 +11516,24 @@ const SubtitleStudyNotes = ({open,onClose,identity,filename,folder,sidecar,onDow
             win.removeEventListener('pagehide',flushReadingPosition);
         };
     },[loaded,open,editing,preview,flushReadingPosition]);
+    React.useLayoutEffect(()=>{
+        if(!loaded || !open || !lookupKey)return;
+        if(editing){
+            const editor=editorRef.current;
+            const match=findSubtitleLookupRange(note.text,lookupKey);
+            if(match && editor && editor.ownerDocument.activeElement!==editor){
+                editor.setSelectionRange(match.start,match.end);
+                const lineHeight=parseFloat(editor.ownerDocument.defaultView.getComputedStyle(editor).lineHeight);
+                editor.scrollTop=note.text.slice(0,match.start).split('\n').length * (lineHeight || 24) - editor.clientHeight*.3;
+            }
+            return;
+        }
+        const reader=readerRef.current;
+        return revealSubtitleLookup(reader,()=>{
+            const blocks=Array.from(reader.querySelectorAll(STUDY_NOTE_READING_BLOCKS));
+            return blocks.length ? blocks : [reader];
+        },lookupKey,'subtitle-note-lookup');
+    },[loaded,open,editing,preview,note.text,lookupKey]);
     const rememberReadingPosition=event=>{
         const reader=event.currentTarget,layout=readerLayout.current;
         if(layout?.reader!==reader || layout.restoredTop===reader.scrollTop ||
@@ -22322,6 +22420,43 @@ ${userQ}`;
         const {accepted,originals}=readReferenceChoices(currentSubtitleProjection,cue);
         return applyCompleteSentenceReferencePreference(currentSubtitleProjection,cue,accepted,originals);
     }, [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+    const [subtitleLookup,setSubtitleLookup]=useState(null);
+    const lookupCue=subtitles[currentIndex];
+    const lookupKey=subtitleLookup?.cue===lookupCue ? subtitleLookup?.key || '' : '';
+    useEffect(()=>{
+        if(!lookupCue)return;
+        const root=subtitleTextRef.current,doc=root?.ownerDocument,win=doc?.defaultView;
+        if(!win)return;
+        let timer;
+        const lookup=()=>{
+            win.clearTimeout(timer);
+            timer=win.setTimeout(()=>{
+                const key=normalizeSubtitleUnicode(readSubtitleLookupSelection(root)).key;
+                if(key)setSubtitleLookup(previous=>previous?.cue===lookupCue && previous.key===key ? previous : {cue:lookupCue,key});
+            },160);
+        };
+        doc.addEventListener('selectionchange',lookup);
+        return ()=>{doc.removeEventListener('selectionchange',lookup);win.clearTimeout(timer);};
+    },[lookupCue]);
+    const referenceLookup=useMemo(()=>{
+        if(!lookupKey || !embeddedKnowledgeAlignmentIndex.entries.length)return null;
+        const ranges=currentSubtitlePresentation?.ranges?.length ? currentSubtitlePresentation.ranges
+            : subtitleReferenceResolver.resolveInTimeline(subtitles,currentIndex).ranges;
+        return findSubtitleReferenceLookup(embeddedKnowledgeAlignmentIndex.entries,lookupKey,ranges || []);
+    },[embeddedKnowledgeAlignmentIndex,lookupKey,currentSubtitlePresentation,subtitleReferenceResolver,subtitles,currentIndex]);
+    const openedSubtitleLookup=useRef(null);
+    useEffect(()=>{
+        if(!referenceLookup || openedSubtitleLookup.current===subtitleLookup)return;
+        openedSubtitleLookup.current=subtitleLookup;
+        setTopPanelMode('document');
+        setIsVideoMasked(false);
+    },[referenceLookup,subtitleLookup]);
+    React.useLayoutEffect(()=>{
+        if(!referenceLookup || isVideoMasked || topPanelMode!=='document')return;
+        const container=embeddedKnowledgeContentRef.current;
+        return revealSubtitleLookup(container,()=>container.querySelectorAll(`[data-knowledge-source-line="${referenceLookup.sourceLine}"] > :first-child`),
+            lookupKey,'subtitle-reference-lookup',referenceLookup);
+    },[referenceLookup,lookupKey,topPanelMode,isVideoMasked,showFurigana]);
     const saveReferenceChoices = (cue,choices) => {
         if (!cue || !choices.length) return;
         const key=getReferenceDecisionCueKey(referenceDecisionFileKey,cue);
@@ -22624,9 +22759,9 @@ ${userQ}`;
     useEffect(() => {
         // Matching continues while the blank-mode panel is collapsed. Reveal
         // the latest rendered mark when it opens, including during resizing.
-        if (knowledgeReverseSelecting || topPanelMode !== 'document' || isVideoMasked || embeddedKnowledgeSourceLines.length === 0) return;
+        if (referenceLookup || knowledgeReverseSelecting || topPanelMode !== 'document' || isVideoMasked || embeddedKnowledgeSourceLines.length === 0) return;
         return installKnowledgeActiveLineFollow(embeddedKnowledgeContentRef.current, embeddedKnowledgeSourceLines[0]);
-    }, [knowledgeReverseSelecting, topPanelMode, isVideoMasked, isSubtitleBlankMode,
+    }, [referenceLookup, knowledgeReverseSelecting, topPanelMode, isVideoMasked, isSubtitleBlankMode,
         embeddedKnowledgePanelHeight, blankReferencePanelHeight, embeddedKnowledgeLoading, embeddedKnowledgeError,
         embeddedKnowledgeRenderIndex, embeddedKnowledgeSourceLines]);
     const isLatinTermWordChar = useCallback((ch = "") => /[A-Za-zÀ-ÖØ-öø-ÿ0-9'’\-]/u.test(ch), []);
@@ -23058,18 +23193,19 @@ ${userQ}`;
         activeKnowledgeSourceLines: embeddedKnowledgeSourceLines,
         activeKnowledgeLineTexts: embeddedKnowledgeLineTexts,
         furiganaSettings,
+        lookupSourceLine:referenceLookup?.sourceLine,
         activeKnowledgeSubtitleText: (referenceDocumentProjection?.aligned || referenceDocumentProjection?.trusted) ? referenceDocumentProjection.text : subtitles[embeddedKnowledgeRenderIndex]?.text || "",
         treatWholeDocumentAsOriginal: embeddedKnowledgeAlignmentIndex.useWholeDocument,
         manualKnowledgeAnchorMode: embeddedKnowledgeManualAnchorMode,
         onKnowledgeSourceLineConfirm: handleEmbeddedKnowledgeSourceLineConfirm
         };
-        const view = getKnowledgeReverseReadingView(next, knowledgeReverseReadingViewRef.current, knowledgeReverseSelecting);
+        const view = getKnowledgeReverseReadingView(next, knowledgeReverseReadingViewRef.current, knowledgeReverseSelecting && !referenceLookup);
         knowledgeReverseReadingViewRef.current = view;
         return view;
     }, [knowledgeReverseSelecting, embeddedKnowledgeText, embeddedKnowledgeFontSize, trackLanguage, embeddedKnowledgeFileInfo?.targetLanguage,
         embeddedKnowledgeIsDirectBookText, embeddedKnowledgeTermEntries, handleKnowledgePreviewTermClick,
         syncOpenKnowledgePreviewToActiveTerm, embeddedKnowledgeSourceLines, subtitles, embeddedKnowledgeRenderIndex,
-        embeddedKnowledgeAlignmentIndex, embeddedKnowledgeManualAnchorMode, handleEmbeddedKnowledgeSourceLineConfirm, referenceDocumentProjection, embeddedKnowledgeLineTexts, furiganaSettings]);
+        embeddedKnowledgeAlignmentIndex, embeddedKnowledgeManualAnchorMode, handleEmbeddedKnowledgeSourceLineConfirm, referenceDocumentProjection, embeddedKnowledgeLineTexts, furiganaSettings, referenceLookup]);
 
     const renderKnowledgePreviewPopupPanel = useCallback((isSplitCaller = false) => {
         if (!knowledgePreviewTermPopup || !Array.isArray(knowledgePreviewTermPopup.items) || knowledgePreviewTermPopup.items.length <= 0) return null;
@@ -24145,7 +24281,7 @@ ${userQ}`;
     const canShowEmbeddedKnowledgePanel = true;
     const isTopPanelDocumentMode = topPanelMode === 'document';
     const isTopPanelMediaMode = topPanelMode === 'media';
-    const isBlankReferencePanel = canCollapseBlankReferencePanel({documentMode:isTopPanelDocumentMode,blankMode:isSubtitleBlankMode,
+    const isBlankReferencePanel = !referenceLookup && canCollapseBlankReferencePanel({documentMode:isTopPanelDocumentMode,blankMode:isSubtitleBlankMode,
         text:embeddedKnowledgeText,loading:embeddedKnowledgeLoading,error:embeddedKnowledgeError});
     const effectiveTopPanelHeight = isBlankReferencePanel ? (blankReferencePanelHeight ?? 0)
         : isTopPanelDocumentMode && isSubtitleBlankMode ? Math.max(28,embeddedKnowledgePanelHeight || 50) : embeddedKnowledgePanelHeight;
@@ -25462,7 +25598,10 @@ ${userQ}`;
                                     </ol>
                                 </SubtitleFloatingPanel>}
                             <SubtitleStudyNotes key={studyNotesIdentity} open={showStudyNotes} onClose={closeStudyNotes}
-                                identity={studyNotesIdentity} filename={studyNotesSidecar?.name || studyNotesFilename} folder={studyNotesFolder} sidecar={studyNotesSidecar} onDownload={saveBlobByBrowserDownload} />
+                                identity={studyNotesIdentity} filename={studyNotesSidecar?.name || studyNotesFilename} folder={studyNotesFolder} sidecar={studyNotesSidecar} onDownload={saveBlobByBrowserDownload} lookupKey={lookupKey} />
+                            <style>{`::highlight(subtitle-reference-lookup){background:#bae6fd;color:#0f172a}
+                                ::highlight(subtitle-note-lookup){background:#bae6fd;color:#0f172a}
+                                [data-subtitle-lookup-match]{background:#e0f2fe}`}</style>
 
                             {/* SHADOWING PROGRESS BAR */}
                             {isWaitingShadow && (

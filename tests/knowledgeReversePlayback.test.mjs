@@ -7,7 +7,33 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
  const marker=source.split('\n').find(line=>line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
  const helpers=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='))+
   source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
- const api=vm.runInNewContext(marker+'\n'+helpers+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture})');
+ const api=vm.runInNewContext(marker+'\n'+helpers+'\n({createKnowledgeReverseLookup,cleanKnowledgeReverseSelection,captureKnowledgeReverseSelection,getKnowledgeReverseReadingView,installKnowledgeReverseSelectionCapture,findSubtitleLookupRange,findSubtitleReferenceLookup,readSubtitleLookupSelection,normalizeSubtitleUnicode})');
+ test('selected subtitle text locates the corresponding occurrence and preserves Unicode offsets: '+file,()=>{
+  for(const [query,actual] of [['CAFÉ','Cafe\u0301'],['何ですか','何ですか'],['المدرسة','المدرسة']]){
+   const key=api.normalizeSubtitleUnicode(query).key;
+   const value=actual+' / '+actual;
+   const entries=[{sourceLine:1,raw:actual},{sourceLine:12,raw:value}];
+   const preferred={sourceLine:12,start:value.lastIndexOf(actual),end:value.length};
+   const result=api.findSubtitleReferenceLookup(entries,key,[preferred]);
+   assert.equal(result.sourceLine,12);
+   assert.equal(result.start,preferred.start);
+   assert.equal(value.slice(result.start,result.end),actual);
+   assert.equal(api.findSubtitleReferenceLookup(entries,key,[]).sourceLine,1);
+   assert.equal(api.findSubtitleLookupRange('No matching passage',key),null);
+  }
+ });
+ test('subtitle lookup reads selected base text without the ruby or blank inputs: '+file,()=>{
+  let inside=true,hasInput=false,fragment;
+  const root={contains:()=>inside,ownerDocument:{getSelection:()=>({rangeCount:1,getRangeAt:()=>({cloneContents:()=>{
+   fragment={textContent:'今日きょうの天気',querySelector:()=>hasInput,querySelectorAll:()=>[{remove(){fragment.textContent='今日の天気';}}]};
+   return fragment;
+  }})})}};
+  assert.equal(api.readSubtitleLookupSelection(root),'今日の天気');
+  hasInput=true;
+  assert.equal(api.readSubtitleLookupSelection(root),'');
+  inside=false;
+  assert.equal(api.readSubtitleLookupSelection(root),'');
+ });
  const cue=(text,index)=>({text,start:index*5,end:index*5+5});
  const first='The researchers carefully examined the evidence and described their important discovery.';
  const next='The signatories agreed to join the bloc after the final meeting yesterday.';

@@ -66,7 +66,7 @@ for (const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         const code=source.slice(source.lastIndexOf('    useEffect(() => {',source.indexOf('// Matching continues while the blank-mode')),
             source.indexOf('    const isLatinTermWordChar ='));
         let previous,cleanup,starts=0,stops=0;
-        const state={knowledgeReverseSelecting:false,topPanelMode:'document',isVideoMasked:false,isSubtitleBlankMode:true,
+        const state={referenceLookup:null,knowledgeReverseSelecting:false,topPanelMode:'document',isVideoMasked:false,isSubtitleBlankMode:true,
             embeddedKnowledgePanelHeight:50,blankReferencePanelHeight:null,embeddedKnowledgeLoading:false,embeddedKnowledgeError:'',
             embeddedKnowledgeRenderIndex:8,embeddedKnowledgeSourceLines:[13],embeddedKnowledgeContentRef:{current:{}},
             installKnowledgeActiveLineFollow:(container,line)=>{assert.equal(line,13);starts++;return ()=>stops++;},
@@ -76,6 +76,8 @@ for (const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         context.isSubtitleBlankMode=false;render();assert.equal(starts,2,'same cue must be revealed after reopening');
         context.knowledgeReverseSelecting=true;render();assert.equal(stops,2);assert.equal(starts,2);
         context.knowledgeReverseSelecting=false;render();assert.equal(starts,3);
-        context.isVideoMasked=true;render();assert.equal(stops,3);
+        context.referenceLookup={sourceLine:20};render();assert.equal(stops,3);assert.equal(starts,3);
+        context.referenceLookup=null;render();assert.equal(starts,4);
+        context.isVideoMasked=true;render();assert.equal(stops,4);
     });
 }
