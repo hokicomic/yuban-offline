@@ -204,6 +204,29 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const short=[{text:'After a quick',start:10,end:12},{text:rawFirst.slice('After a quick '.length),start:12,end:20},cues[1]];
         assert.equal(api.groupSubtitlesByReferenceSentences(short,index)[0].sourceCues.length,3,'a short opening cue can gather its anchor from the following cue');
     });
+    test('sentence grouping verifies the ending when a subtitle word is split or joined: ' + file, () => {
+        const start="It is also the story of a book, a book called The Hitch Hiker's Guide to the Galaxy";
+        const middle='not an Earth book, never published on Earth, and until the terrible catastrophe occurred,';
+        for(const [referenceEnd,rawEnd] of [
+            ['never seen or heard of by any Earthman.', 'never seen or heard of by any Earth man.'],
+            ['never seen or heard of by any space traveler.', 'never seen or heard of by any spacetraveler.'],
+        ]) {
+            const next={text:'Nevertheless, a wholly remarkable book.',start:25,end:30};
+            const cues=[{text:start+'.',start:10,end:16},{text:middle,start:16,end:21},{text:rawEnd,start:21,end:25},next];
+            const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+start+' - '+middle+' '+referenceEnd+'\n\n'+next.text);
+            const grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+            assert.equal(grouped.length,2);
+            assert.deepEqual(Array.from(grouped[0].sourceCues),cues.slice(0,3));
+            assert.equal(grouped[0].start,10);
+            assert.equal(grouped[0].end,25);
+            assert.equal(grouped[1],next);
+            const projection=api.createSubtitleReferenceResolver(index).resolveWithNeighbours(grouped[0],null,next);
+            assert.ok(projection.aligned);
+            assert.ok(projection.referenceText.endsWith(referenceEnd));
+            const truncated=[...cues.slice(0,2),{...cues[2],text:rawEnd+' Nevertheless,'}];
+            assert.equal(api.groupSubtitlesByReferenceSentences(truncated,index),truncated,'a timed cue containing the next sentence is never split at a guessed time');
+        }
+    });
     test('reference grouping respects nested parentheses, abbreviations and sentence boundaries: ' + file, () => {
         const ref='Dr. Vera reviewed the report (including the notes (which were long)) and signed it. She went home.';
         const cues=[{text:'Dr. Vera reviewed the report.',start:1,end:4},{text:'Including the notes which were long and signed it.',start:4,end:8},{text:'She went home.',start:8,end:10}];

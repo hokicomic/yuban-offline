@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.360 · side-by-side-caption-correction";
+const APP_VERSION = "v5.361 · verify-variant-sentence-endings";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7432,6 +7432,14 @@ const groupWordStrategySubtitles = (cues,index) => {
     }
     flush();
     const keys=text=>tokenizeSubtitleReferenceWords(text).map(word=>word.key);
+    const hasVariantSentenceTail = (words, expected, tail, target) => {
+        if(tail.length<4)return false;
+        // These edges only nominate a candidate. The resolver must still
+        // verify every cue and reach the exact last word in the source.
+        if(tail.slice(0,3).every((word,i)=>word===target[i]))return true;
+        return words.slice(-7).join('').endsWith(target.join('')) ||
+            expected.slice(-7).join('').endsWith(tail.join(''));
+    };
     const heads=new Map();
     const headKeys=(words,allowOneDifference)=>{
         const head=words.slice(0,4);
@@ -7475,7 +7483,7 @@ const groupWordStrategySubtitles = (cues,index) => {
             // A word already assigned to the preceding cue is not an ASR
             // omission: do not duplicate it or reuse that cue's audio.
             if(candidate.skip && i>0 && keys(cues[i-1].text).slice(-candidate.skip).join(' ')===candidate.words.slice(0,candidate.skip).join(' '))continue;
-            const tail=candidate.words.slice(-4).join(' ');
+            const target=candidate.words.slice(-4);
             let raw='';
             for(let j=i;j<Math.min(cues.length,i+16);j++) {
                 if(requiresUnicodeSubtitleComparison(cues[j].text))break;
@@ -7484,7 +7492,9 @@ const groupWordStrategySubtitles = (cues,index) => {
                 raw+=(raw?' ':'')+cues[j].text;
                 const words=keys(raw);
                 if(words.length>candidate.words.length+12)break;
-                if(words.slice(-4).join(' ')!==tail)continue;
+                const tail=words.slice(-4);
+                const exactTail=tail.length===target.length && tail.every((word,i)=>word===target[i]);
+                if(!exactTail && !hasVariantSentenceTail(words,candidate.words,tail,target))continue;
                 if(j===i && !candidate.skip)break; // Already complete; keep its existing cue identity.
                 const projection=createSubtitleReferenceResolver({entries:[{sourceLine:0,raw:candidate.text}]}).resolve({text:raw});
                 const mapped=projection.ranges;
@@ -7493,16 +7503,19 @@ const groupWordStrategySubtitles = (cues,index) => {
                 const missingPrefix=candidate.skip>0 && exactRemainder;
                 if(projection.aligned && mapped.length===1 &&
                     mapped[0].start===referenceWords[candidate.skip].start && mapped[0].end===referenceWords.at(-1).end &&
-                    (!candidate.skip || missingPrefix))
-                    matches.push({end:j,text:raw,reference:candidate.text,exactHead:exactCandidates.has(candidate),
+                    (!candidate.skip || missingPrefix)) {
+                    matches.push({end:j,text:raw,reference:candidate.text,exactHead:exactCandidates.has(candidate),exactTail,
                         prefix:missingPrefix?candidate.text.slice(0,referenceWords[candidate.skip].start):''});
-                break;
+                    break;
+                }
             }
         }
         // Repeated wording in the book is harmless here: this operation only
         // joins the same adjacent audio cues, and does not choose corrections.
-        const exactMatches=matches.filter(match=>match.exactHead);
-        const preferred=exactMatches.length ? exactMatches : matches;
+        const exactEndings=matches.filter(match=>match.exactTail);
+        const eligible=exactEndings.length ? exactEndings : matches;
+        const exactMatches=eligible.filter(match=>match.exactHead);
+        const preferred=exactMatches.length ? exactMatches : eligible;
         const endings=[...new Set(preferred.map(match=>match.end))];
         const originals=[...new Set(preferred.map(match=>match.reference))];
         if(endings.length===1 && originals.length===1 && (endings[0]>i || preferred[0].prefix)) {
