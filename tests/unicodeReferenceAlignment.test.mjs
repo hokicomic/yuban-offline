@@ -116,6 +116,45 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         let corrected=raw;for(const item of [...result.reviewDifferences].sort((a,b)=>b.edit.start-a.edit.start))corrected=corrected.slice(0,item.edit.start)+item.edit.text+corrected.slice(item.edit.end);
         assert.equal(api.normalizeSubtitleUnicode(corrected).key,api.normalizeSubtitleUnicode(ref).key);
     });
+    test('a reviewable difference inside three LRC cues does not block complete sentence playback: '+file,()=>{
+        const ref='今年8月、ネパールと中国の国境の近くで、大きい土石流が起こってから、26日で3か月になりました。';
+        const next='ネパールと中国で、今までに1500人以上が亡くなりました。';
+        const cues=[
+            {text:'今年8月、',start:.93,end:3.24},
+            {text:'ネパールと中国の国境の近くで、大きい土石流が起こってから、今日で3ヶ月にな',start:3.24,end:11.09},
+            {text:'りました。',start:11.09,end:13.03},
+            {text:next,start:13.03,end:20.98}
+        ];
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref+'\n'+next);
+        const group=input=>api.groupSubtitlesByReferenceSentences(input,index);
+        const grouped=group(cues);
+        assert.equal(grouped.length,2);
+        assert.equal(grouped[0].start,.93);assert.equal(grouped[0].end,13.03);
+        for(let i=0;i<3;i++)assert.equal(grouped[0].sourceCues[i],cues[i]);
+        assert.equal(grouped[1],cues[3]);
+        assert.match(grouped[0].text,/^今年8月、.*今日で3ヶ月になりました。$/u);
+        const result=api.createSubtitleReferenceResolver(index).resolveInTimeline(grouped,0);
+        assert.equal(result.ranges[0].text,ref);
+        assert.equal(result.reviewDifferences.length,2);
+        const date=result.reviewDifferences.find(item=>item.requiresConfirmation);
+        const preview=api.applySubtitleReferencePreference(result);
+        assert.equal(preview.pendingReviewCount,2);
+        assert.match(preview.text,/今日で3か月になりました。$/u);
+        assert.match(api.applySubtitleReferencePreference(result,new Set([date.signature])).text,/26日で3か月になりました。$/u);
+        assert.equal(group([cues[0],cues[1],cues[3]]).length,3,'do not invent the last cue');
+        assert.equal(group([cues[0],{...cues[1],start:5},cues[2],cues[3]]).length,4,'keep a timing gap outside the sentence');
+        assert.equal(group([cues[0],{...cues[1],text:cues[1].text.replace('今日','25日')},cues[2],cues[3]]).length,4,'do not merge conflicting dates');
+    });
+    test('reviewed grouping keeps whitespace and combining marks in RTL sentences: '+file,()=>{
+        const first='هذه جملة طويلة من الكتاب لنختبر',tail='مطابقة النص بشكل صحيح مع باقي المحتوى؟';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+first+' '+tail);
+        const raw=tail.replace('مطابقة','مُطابقة');
+        const cues=[{text:first,start:0,end:4},{text:raw,start:4,end:10}];
+        const grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+        assert.equal(grouped.length,1);
+        assert.equal(grouped[0].text,first+' '+raw);
+        assert.equal(grouped[0].end,10);
+    });
     test('mixed correction choices retain positional NHK month ruby through the subtitle resolver: '+file,()=>{
         const doc=rubyApi.parseRubyDocument('[原文]\n今年8｜月《がつ》、ネパールと中国の国境の近くで、大きい土石流が起こってから、26｜日《にち》で3か｜月《げつ》になりました。');
         const resolver=api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex(doc.text));

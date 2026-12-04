@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.368 · anchored-date-review";
+const APP_VERSION = "v5.369 · reviewed-sentence-joins";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7621,8 +7621,8 @@ const getUnicodeReferenceSentences = text => {
     return sentences;
 };
 
-// Exact sentence grouping for all scripts; language-specific spelling repair
-// remains a separate operation. A failed merge leaves the original cues intact.
+// Join a complete reference sentence using existing cue boundaries. Exact
+// matches take precedence over reviewed wording; neither can invent timing.
 const groupUnicodeSubtitlesByReferenceSentences = (cues,index) => {
     const heads=new Map();
     let paragraph='',lastLine=-2;
@@ -7646,20 +7646,33 @@ const groupUnicodeSubtitlesByReferenceSentences = (cues,index) => {
             if(j>i && cues[j].start-cues[j-1].end>1)break;
             leading+=(leading?' ':'')+cues[j].text;
         }
-        const candidates=heads.get(normalizeSubtitleUnicode(leading).key.slice(0,8)) || [],matches=[];
+        const candidates=heads.get(normalizeSubtitleUnicode(leading).key.slice(0,8)) || [];
+        const exact=[],reviewed=[];
         for(const candidate of candidates) {
             let raw='';
             for(let j=i;j<Math.min(cues.length,i+16);j++) {
                 if(cues[j].referenceSentenceGroup)break;
                 if(j>i && (cues[j].start-cues[j-1].end>1 || cues[j].start<cues[j-1].start))break;
                 if(cues[j].end-cues[i].start>120)break;
-                raw+=(raw?' ':'')+cues[j].text;
-                const key=normalizeSubtitleUnicode(raw).key;
-                if(key===candidate.key){if(j>i)matches.push({end:j,text:raw,reference:candidate.reference});break;}
-                if(!candidate.key.startsWith(key))break;
+                raw+=(raw?'\n':'')+cues[j].text;
+                const text=compactSubtitleReferenceLines(raw),key=normalizeSubtitleUnicode(text).key;
+                if(key===candidate.key){exact.push({end:j,text,reference:candidate.reference});break;}
+                if(key.length>candidate.key.length+14)break;
+                // Only the complete run of timed cues may prove coverage.
+                // The shared resolver verifies the text between exact edges,
+                // including reviewable internal differences.
+                if(j===i || Math.abs(key.length-candidate.key.length)>14 ||
+                    !key.endsWith(candidate.key.slice(-4)) || key.length<16 || !requiresUnicodeSubtitleComparison(text))continue;
+                candidate.resolve ||= createUnicodeSubtitleReferenceResolver({entries:[{sourceLine:0,raw:candidate.reference}]});
+                const projection=candidate.resolve(text),range=projection.ranges?.[0];
+                if(projection.aligned && projection.ranges.length===1 &&
+                    normalizeSubtitleUnicode(range.text).key===candidate.key &&
+                    !projection.boundaryOmissions?.length &&
+                    projection.reviewDifferences?.every(({edit})=>edit.from.trim() && edit.to.trim()))reviewed.push({end:j,text,reference:candidate.reference});
             }
         }
-        if(matches.length && new Set(matches.map(match=>match.end)).size===1 && new Set(matches.map(match=>match.reference)).size===1) {
+        const matches=exact.length?exact:reviewed;
+        if(matches[0]?.end>i && new Set(matches.map(match=>match.end)).size===1 && new Set(matches.map(match=>match.reference)).size===1) {
             const match=matches[0];result.push({...cues[i],end:cues[match.end].end,text:match.text,referenceSentenceGroup:true,
                 referenceSentenceText:match.reference,referenceSentencePrefix:'',sourceCues:cues.slice(i,match.end+1)});
             i=match.end;changed=true;
@@ -8014,7 +8027,8 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                     const start=sentence.index+sentence.text.indexOf(ref),range={sourceLine:line,start,end:start+ref.length,text:ref};
                     const globalStart=offsets.findIndex(item=>item && item.sourceLine===line && item.start>=start);
                     if((after.length && globalStart!==afterIndex) || (before.length && globalStart+key.length!==beforeIndex))continue;
-                    nearby.push({text:raw,aligned:true,trusted:false,changed:false,edits:[],ranges:[range],referenceText:ref,boundaryOmissions:[],alignmentMethod:'unicode_anchored_difference',reviewDifferences:edits.map(edit=>({side:'difference',text:`${edit.from} → ${edit.to}`,signature:JSON.stringify(['unicode-context',range,edit]),edit}))});
+                    nearby.push({text:raw,aligned:true,trusted:false,changed:false,edits:[],ranges:[range],referenceText:ref,boundaryOmissions:[],alignmentMethod:'unicode_anchored_difference',reviewDifferences:edits.map(edit=>({side:'difference',text:`${edit.from} → ${edit.to}`,signature:JSON.stringify(['unicode-context',range,edit]),edit,
+                        requiresConfirmation:!haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(edit.from).key,normalizeSubtitleUnicode(edit.to).key)}))});
                 }
             }
             if(nearby.length===1)return nearby[0];
