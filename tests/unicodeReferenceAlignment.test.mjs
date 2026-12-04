@@ -19,6 +19,50 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         assert.equal(result.trusted,false);assert.equal(result.raw,raw);
         assert.equal(engine(reference+'\n'+reference).resolve({text:raw}).reason,'ambiguous');
     });
+    test('anchored date wording aligns at sentence start and inside a sentence without changing speech or timing: '+file,()=>{
+        const earlier='11月30日この看板の電気が消えました。';
+        const following='古くなったので新しくするためです。';
+        const last='新しい看板は2027年の春にできて、また電気で光ります。';
+        const cues=[
+            {text:'おととい、この看板の電気が消えました。',start:20.04,end:23.60},
+            {text:'古くなったので、新しくするためです。',start:24.92,end:27.98},
+            {text:'新しい看板は来年の春にできてまた電気で光ります',start:47.40,end:53.48}
+        ];
+        const resolver=engine(earlier+following+'\n'+last);
+        for(const [i,source] of [[0,earlier],[2,last]]){
+            const match=resolver.resolveInTimeline(cues,i);
+            assert.equal(match.aligned,true);
+            assert.equal(match.trusted,false);
+            assert.equal(match.ranges.length,1);
+            assert.equal(match.ranges[0].text,source.slice(0,-1));
+            const [choice]=match.reviewDifferences;
+            assert.equal(choice.requiresConfirmation,true);
+            const preview=api.applySubtitleReferencePreference(match);
+            assert.equal(preview.text,cues[i].text);
+            assert.equal(preview.pendingReviewCount,1);
+            assert.equal(preview.provisionalReviewCount,0);
+            assert.equal(api.applySubtitleReferencePreference(match,new Set([choice.signature])).text,source);
+            const original=api.applySubtitleReferencePreference(match,null,new Set([choice.signature]));
+            assert.equal(original.text,cues[i].text);
+            assert.equal(original.pendingReviewCount,0);
+        }
+        assert.equal(resolver.resolveInTimeline(cues,1).text,following);
+        assert.deepEqual(cues.map(({start,end})=>[start,end]),[[20.04,23.60],[24.92,27.98],[47.40,53.48]]);
+        assert.equal(engine(last+'\n'+last).resolve(cues[2]).reason,'ambiguous');
+        const distinct=last.replace('2027','2028');
+        assert.equal(engine(last).resolve({text:distinct}).aligned,undefined);
+        const long=last.replace('の春に','の春の終わりに予定どおり');
+        assert.equal(engine(long).resolve({text:long.replace('2027','2028')}).aligned,undefined);
+    });
+    test('anchored quantities can be reviewed with RTL text and combining marks: '+file,()=>{
+        const raw='العام القادم سَيَبدأ العمل على تجديد المبنى الرئيسي.';
+        const ref='٢٠٢٧ سَيَبدأ العمل على تجديد المبنى الرئيسي.';
+        const result=engine(ref).resolve({text:raw});
+        assert.equal(result.aligned,true);
+        assert.equal(result.reviewDifferences[0].edit.from,'العام القادم');
+        assert.equal(result.reviewDifferences[0].edit.to,'٢٠٢٧');
+        assert.equal(api.applySubtitleReferencePreference(result).text,raw);
+    });
     test('numeric spelling folds equal values and keeps units, conflicting values and nonnumeric words distinct: '+file,()=>{
         const key=api.normalizeSubtitleUnicode;
         const equivalents=[

@@ -954,7 +954,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.367 · position-bound-document-ruby";
+const APP_VERSION = "v5.368 · anchored-date-review";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8200,7 +8200,7 @@ const getSubtitleReferenceStatus = ({loading,error,hasText,active,hasCue,enabled
         return {text:'本句未對到文本',tone:'text-amber-700'};
     }
     if (!enabled) return {text:'已對到文本・校正關閉',tone:'text-slate-500'};
-    if ((projection.provisionalReviewCount ?? projection.reviewDifferences?.length) > 0) return {text:'已對到文本・有差異待確認',tone:'text-amber-700'};
+    if ((projection.pendingReviewCount ?? projection.provisionalReviewCount ?? projection.reviewDifferences?.length) > 0) return {text:'已對到文本・有差異待確認',tone:'text-amber-700'};
     if (projection.boundaryOmissions?.length) return {text:'已對到文本・有漏字待確認',tone:'text-amber-700'};
     return {text:projection.changed?'已對到文本・已校正':projection.originalReviewCount?'已對到文本・依原字幕':'已對到文本・無需校正',tone:'text-emerald-700'};
 };
@@ -8685,9 +8685,39 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
     return {referenceReadings,cueReadings,cueReadingKeys,fold};
 };
 
-const haveSameSubtitleNumberKeys = (left,right) => {
-    const numbers=value=>value.match(/[+−-]?\p{N}+(?:[.,:*/٫٬]\p{N}+)*(?:[%٪‰])?/gu) || [];
-    return JSON.stringify(numbers(left))===JSON.stringify(numbers(right));
+const getSubtitleNumberKeys = value => value.match(/[+−-]?\p{N}+(?:[.,:*/٫٬]\p{N}+)*(?:[%٪‰])?/gu) || [];
+const haveSameSubtitleNumberKeys = (left,right) =>
+    JSON.stringify(getSubtitleNumberKeys(left))===JSON.stringify(getSubtitleNumberKeys(right));
+
+// Locate a changed phrase by its unchanged sentence context. Quantities on
+// only one side are a candidate for review, never evidence of equal wording.
+const getAnchoredSubtitleQuantityDifference = (raw,reference,rawNorm,refNorm) => {
+    const query=rawNorm.key,key=refNorm.key;
+    if(Math.abs(query.length-key.length)>14 || !/\p{N}/u.test(query+key) || haveSameSubtitleNumberKeys(query,key))return null;
+    const a=Array.from(query),b=Array.from(key),shorter=Math.min(a.length,b.length);
+    let head=0,tail=0;
+    while(head<shorter && a[head]===b[head])head++;
+    while(tail<shorter-head && a.at(-tail-1)===b.at(-tail-1))tail++;
+    const hasTwoAnchors=head>=5 && tail>=5 && head+tail>=Math.max(a.length,b.length)*.78;
+    const hasEdgeAnchor=(head===0 || tail===0) && head+tail>=13 && head+tail>=Math.max(a.length,b.length)*.68;
+    if(!hasTwoAnchors && !hasEdgeAnchor)return null;
+    const rawEnd=a.length-tail,refEnd=b.length-tail;
+    if(rawEnd<=head || refEnd<=head || Math.max(rawEnd-head,refEnd-head)>16)return null;
+    const fromNumbers=getSubtitleNumberKeys(a.slice(head,rawEnd).join(''));
+    const toNumbers=getSubtitleNumberKeys(b.slice(head,refEnd).join(''));
+    if(Boolean(fromNumbers.length)===Boolean(toNumbers.length))return null;
+    // Keep every number outside the changed phrase. This also rejects edits
+    // inside a numeric token, such as a differing digit or a decimal suffix.
+    if(getSubtitleNumberKeys(query).length-fromNumbers.length!==getSubtitleNumberKeys(key).length-toNumbers.length)return null;
+    const bounds=(normalized,end)=>{
+        const units=normalized.units.flatMap(unit=>Array.from(unit.key,()=>unit));
+        if(units[head]===units[head-1] || units[end]===units[end-1])return null;
+        return [units[head].start,units[end-1].end];
+    };
+    const rawBounds=bounds(rawNorm,rawEnd),refBounds=bounds(refNorm,refEnd);
+    if(!rawBounds || !refBounds)return null;
+    const [start,end]=rawBounds,text=reference.slice(...refBounds);
+    return {start,end,text,from:raw.slice(start,end),to:text,kind:'spelling'};
 };
 const hasBoundedSubtitleReadingDifference = (query,key,maxCost) => {
     if(!haveSameSubtitleNumberKeys(query,key))return false;
@@ -8832,13 +8862,30 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 }
             }
         }
-        if(!profile && !exactOnly && !candidates.length && query.length>=32){
+        if(!profile && !exactOnly && !candidates.length && query.length>=16){
+            const rawNorm=normalizeSubtitleUnicode(raw);
             const nearby=[];
             for(const [line,lineText] of lineTexts){
                 if(sequential && sourceLine>=0 && (line<sourceLine-1 || line>sourceLine+48))continue;
                 for(const sentence of getUnicodeReferenceSentences(lineText)){
                     const ref=sentence.text.trim(),norm=normalizeSubtitleUnicode(ref),key=norm.key;
-                    if(Math.abs(key.length-query.length)>4)continue;
+                    const quantityEdit=getAnchoredSubtitleQuantityDifference(raw,ref,rawNorm,norm);
+                    if(quantityEdit){
+                        const start=sentence.index+sentence.text.indexOf(ref);
+                        const globalStart=boundary({sourceLine:line,start:start+norm.units[0].start},false);
+                        const globalEnd=globalStart+key.length;
+                        if(globalStart<0 || (after.length && globalStart!==afterIndex) || (before.length && globalEnd!==beforeIndex))continue;
+                        const ranges=getRanges(globalStart,globalEnd);
+                        nearby.push({text:raw,aligned:true,trusted:false,changed:false,edits:[],ranges,referenceText:ref,
+                            boundaryOmissions:[],alignmentMethod:'unicode_quantity_context',reviewDifferences:[{
+                                side:'difference',text:`${quantityEdit.from} → ${quantityEdit.to}`,
+                                signature:JSON.stringify(['quantity-context',ranges,quantityEdit]),edit:quantityEdit,requiresConfirmation:true
+                            }]});
+                        continue;
+                    }
+                    if(query.length<32 || Math.abs(key.length-query.length)>4)continue;
+                    const queryNumbers=getSubtitleNumberKeys(query),referenceNumbers=getSubtitleNumberKeys(key);
+                    if(queryNumbers.length===referenceNumbers.length && !haveSameSubtitleNumberKeys(query,key))continue;
                     const qa=Array.from(query),kb=Array.from(key);if(qa.length*kb.length>300000)continue;
                     let prefix=0,suffix=0;
                     while(prefix<Math.min(qa.length,kb.length) && qa[prefix]===kb[prefix])prefix++;
@@ -8849,7 +8896,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                     for(let i=1;i<=qa.length;i++)for(let j=1;j<=kb.length;j++)dp[i*width+j]=Math.min(dp[(i-1)*width+j]+1,dp[i*width+j-1]+1,dp[(i-1)*width+j-1]+(qa[i-1]===kb[j-1]?0:1));
                     const cost=dp[qa.length*width+kb.length];if(!cost || cost>Math.min(6,Math.floor(Math.max(qa.length,kb.length)*.08)))continue;
                     const locate=(normalized,at)=>{let n=0;for(const unit of normalized.units){if(at<n+unit.key.length)return unit;n+=unit.key.length;}return null;};
-                    const rawNorm=normalizeSubtitleUnicode(raw),ops=[];let i=qa.length,j=kb.length;
+                    const ops=[];let i=qa.length,j=kb.length;
                     while(i || j){if(i && j && dp[i*width+j]===dp[(i-1)*width+j-1]+(qa[i-1]===kb[j-1]?0:1)){ops.push({equal:qa[i-1]===kb[j-1],a:--i,b:--j});}else if(i && dp[i*width+j]===dp[(i-1)*width+j]+1)ops.push({a:--i,b:j,remove:true});else ops.push({a:i,b:--j,insert:true});}
                     ops.reverse();const edits=[];let group=[],splitUnit=false;
                     const isUnitBoundary=(normalized,at)=>at===0 || at===normalized.key.length ||
@@ -9571,7 +9618,7 @@ const buildSubtitleReferenceDisplayEdits = (raw, reference) => {
 const applySubtitleReferenceOriginalText = projection => {
     if (!projection?.aligned || !projection.trusted || !projection.referenceText ||
         projection.reviewDifferences?.length || projection.boundaryOmissions?.length) return projection;
-    if(projection.alignmentMethod==='reading_context'){const text=projection.referenceText;return {...projection,text,changed:text!==projection.raw,edits:buildSubtitleReferenceDisplayEdits(projection.raw,text),referenceTextApplied:true,referenceNames:[]};}
+    if(['reading_context','unicode_quantity_context'].includes(projection.alignmentMethod)){const text=projection.referenceText;return {...projection,text,changed:text!==projection.raw,edits:buildSubtitleReferenceDisplayEdits(projection.raw,text),referenceTextApplied:true,referenceNames:[]};}
     if(projection.alignmentMethod==='unicode_exact')return {...projection,referenceTextApplied:true,referenceNames:[]};
     let reference=projection.referenceText;
     // Preserve reliable caption word boundaries when the book has joined the
@@ -9621,7 +9668,8 @@ const applySubtitleReferencePreference = (projection, accepted, originals) => {
     // provisional preference, never an implicit confirmation. Boundary omissions
     // still need the explicit action above. Original choices persist per cue.
     const pending=confirmed.reviewDifferences;
-    const preferred=pending.filter(item=>!originals?.has(item.signature));
+    const awaitingChoice=pending.filter(item=>!originals?.has(item.signature));
+    const preferred=awaitingChoice.filter(item=>!item.requiresConfirmation);
     const provisional=applySubtitleReferenceBoundaryAcceptance(confirmed,new Set(preferred.map(item=>item.signature)));
     // Once the displayed words cover the whole reference span, restore its
     // punctuation without requiring new timing or approving spelling edits.
@@ -9633,8 +9681,8 @@ const applySubtitleReferencePreference = (projection, accepted, originals) => {
         : provisional;
     return {...display,trusted:confirmed.trusted,reviewDifferences:pending,
         acceptedBoundaryCount:confirmed.acceptedBoundaryCount || 0,acceptedReviewCount:confirmed.acceptedReviewCount || 0,
-        provisionalReviewCount:preferred.length,provisionalReviewSignatures:preferred.map(item=>item.signature),
-        originalReviewCount:pending.length-preferred.length};
+        pendingReviewCount:awaitingChoice.length,provisionalReviewCount:preferred.length,provisionalReviewSignatures:preferred.map(item=>item.signature),
+        originalReviewCount:pending.length-awaitingChoice.length};
 };
 const findKnowledgePreciseSubtitleRanges = (source, subtitleText) => {
     // Exact short fragments need no correction inference. For transcription
@@ -26467,7 +26515,7 @@ ${userQ}`;
                                             <span role="status" aria-label="本句文本對照狀態" aria-live="polite" title={subtitleReferenceStatus.text}
                                                 className={`whitespace-nowrap text-[11px] ${subtitleReferenceStatus.tone}`}>
                                                 {currentSubtitlePresentation?.reviewDifferences?.length > 0 && referenceSubtitleCorrectionEnabled
-                                                    ? (currentSubtitlePresentation.provisionalReviewCount ? `待確認 ${currentSubtitlePresentation.provisionalReviewCount} 處` : '已依原字幕')
+                                                    ? (currentSubtitlePresentation.pendingReviewCount ? `待確認 ${currentSubtitlePresentation.pendingReviewCount} 處` : '已依原字幕')
                                                     : subtitleReadingState?.pending && subtitleReadingState.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && !currentSubtitleProjection?.aligned
                                                         ? '比對讀音中…' : subtitleReferenceStatus.text}
                                             </span>
