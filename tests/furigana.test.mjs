@@ -110,3 +110,25 @@ test('unhighlighted reference paragraphs render original ruby, not just the acti
  const plain=renderToStaticMarkup(React.createElement(markdownModule.exports.MarkdownView,{...props,furiganaSettings:{...props.furiganaSettings,enabled:false}}));
  assert.doesNotMatch(plain,/<ruby|にっぽんじん/);assert.match(plain,/日本人/);
 });
+
+
+test('rendered title range retains its ruby even when colophon repeats title without ruby',()=>{
+ const doc=parseRubyDocument('｜太郎《たろう》くんの｜夏休《なつやす》み\n\n太郎くんの夏休み');
+ const title=doc.text.split('\n')[0];
+ assert.deepEqual(originalReadingsForText(title,doc),[]); // unlocated repeated text stays conservative
+ const atLine=line=>api.projectAlignedRuby(title,doc,[{sourceLine:line,start:0,end:title.length,text:title}]);
+ assert.deepEqual(atLine(0).map(x=>[x.base,x.reading]),[['太郎','たろう'],['夏休','なつやす']]);
+ assert.deepEqual(atLine(2),[]);
+ const jsx=readFileSync(new URL('../yuban-original.jsx',import.meta.url),'utf8');
+ assert.ok(jsx.includes('referenceRanges={rubyRanges} contextText={rubyContext} contextOffset={rubyOffset+offset}'));
+ assert.ok(jsx.includes('buildKnowledgeLinkedNodes(plainTextForLink, `mdk-${i}`, seg.sourceLine)'));
+});
+
+test('MarkdownView binds title ruby before and inside active highlight',()=>{
+ const doc=parseRubyDocument('｜太郎《たろう》くんの｜夏休《なつやす》み\n\n太郎くんの夏休み');
+ for(const active of [-1,0]){
+  const html=renderToStaticMarkup(React.createElement(markdownModule.exports.MarkdownView,{content:doc.text,trackLanguage:'ja-JP',treatWholeDocumentAsOriginal:true,furiganaSettings:{enabled:true,document:doc},activeKnowledgeSourceLine:active,activeKnowledgeSubtitleText:doc.text.split('\n')[0]}));
+  assert.match(html,/たろう/);assert.match(html,/なつやす/);
+  assert.equal((html.match(/data-furigana-source="original"/g)||[]).length,2);
+ }
+});

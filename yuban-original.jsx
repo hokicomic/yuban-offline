@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.366 · reset-lookup-between-cues";
+const APP_VERSION = "v5.367 · position-bound-document-ruby";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -9607,10 +9607,20 @@ const MarkdownView = ({
     const knowledgeTermClickRef = useRef(onKnowledgeTermClick);
     React.useLayoutEffect(() => { knowledgeTermClickRef.current = onKnowledgeTermClick; }, [onKnowledgeTermClick]);
 
-    const buildKnowledgeLinkedNodes = (text, keyPrefix = "mdk") => {
+    const rubySourceLines=useMemo(()=>String(furiganaSettings?.document?.text || '').split('\n'),[furiganaSettings?.document]);
+    const knowledgeSourceLines=useMemo(()=>sourceContent.split('\n'),[sourceContent]);
+
+    const buildKnowledgeLinkedNodes = (text, keyPrefix = "mdk", sourceLine = -1, rubyContext = text, rubyOffset = 0) => {
         const source = String(text || "");
         if (!source) return source;
-        const withRuby=(value)=>(furiganaSettings?.enabled?<FuriganaView text={value} settings={furiganaSettings} />:value);
+        // Bind document ruby to this rendered line, never an unlocated
+        // same-text occurrence elsewhere (e.g. a plain colophon title).
+        const documentLine=rubySourceLines[sourceLine];
+        const sourceLineText=knowledgeSourceLines[sourceLine];
+        const rubyRanges=Number.isInteger(sourceLine) && sourceLine>=0 && documentLine===sourceLineText
+            ? [{sourceLine,start:0,end:documentLine.length,text:documentLine}] : null;
+        const withRuby=(value,offset=0)=>(furiganaSettings?.enabled?<FuriganaView text={value} settings={furiganaSettings}
+            referenceRanges={rubyRanges} contextText={rubyContext} contextOffset={rubyOffset+offset} />:value);
         if (!enableKnowledgeTermLinks) return withRuby(source);
         if (!Array.isArray(knowledgeTermEntries) || knowledgeTermEntries.length === 0) return withRuby(source);
         if (typeof onKnowledgeTermClick !== "function") return withRuby(source);
@@ -9655,13 +9665,13 @@ const MarkdownView = ({
 
             if (hitPos < 0 || hitMatches.length === 0) {
                 if (cursor < source.length) {
-                    nodes.push(<React.Fragment key={`${keyPrefix}-text-${tokenIdx++}`}>{withRuby(source.slice(cursor))}</React.Fragment>);
+                    nodes.push(<React.Fragment key={`${keyPrefix}-text-${tokenIdx++}`}>{withRuby(source.slice(cursor), cursor)}</React.Fragment>);
                 }
                 break;
             }
 
             if (hitPos > cursor) {
-                nodes.push(<React.Fragment key={`${keyPrefix}-text-${tokenIdx++}`}>{withRuby(source.slice(cursor, hitPos))}</React.Fragment>);
+                nodes.push(<React.Fragment key={`${keyPrefix}-text-${tokenIdx++}`}>{withRuby(source.slice(cursor, hitPos), cursor)}</React.Fragment>);
             }
 
             const longest = hitMatches[0];
@@ -9739,14 +9749,14 @@ const MarkdownView = ({
             const nodes = [];
             let cursor = 0;
             ranges.forEach((range, index) => {
-                if (range.start > cursor) nodes.push(<React.Fragment key={`${keyPrefix}-before-${index}`}>{buildKnowledgeLinkedNodes(source.slice(cursor, range.start), `${keyPrefix}-before-${index}`)}</React.Fragment>);
-                nodes.push(<mark key={`${keyPrefix}-exact-${index}`} data-active-knowledge-highlight="true" className="rounded-md bg-amber-100 ring-1 ring-amber-300 px-1">{buildKnowledgeLinkedNodes(source.slice(range.start, range.end), `${keyPrefix}-exact-${index}`)}</mark>);
+                if (range.start > cursor) nodes.push(<React.Fragment key={`${keyPrefix}-before-${index}`}>{buildKnowledgeLinkedNodes(source.slice(cursor, range.start), `${keyPrefix}-before-${index}`, sourceLine, source, cursor)}</React.Fragment>);
+                nodes.push(<mark key={`${keyPrefix}-exact-${index}`} data-active-knowledge-highlight="true" className="rounded-md bg-amber-100 ring-1 ring-amber-300 px-1">{buildKnowledgeLinkedNodes(source.slice(range.start, range.end), `${keyPrefix}-exact-${index}`, sourceLine, source, range.start)}</mark>);
                 cursor = range.end;
             });
-            if (cursor < source.length) nodes.push(<React.Fragment key={`${keyPrefix}-after`}>{buildKnowledgeLinkedNodes(source.slice(cursor), `${keyPrefix}-after`)}</React.Fragment>);
+            if (cursor < source.length) nodes.push(<React.Fragment key={`${keyPrefix}-after`}>{buildKnowledgeLinkedNodes(source.slice(cursor), `${keyPrefix}-after`, sourceLine, source, cursor)}</React.Fragment>);
             return nodes;
         }
-        return buildKnowledgeLinkedNodes(source, keyPrefix);
+        return buildKnowledgeLinkedNodes(source, keyPrefix, sourceLine);
     };
 
     const getSpeakMode = (text) => {
@@ -10031,7 +10041,7 @@ const MarkdownView = ({
                                     <div className="whitespace-pre-wrap leading-relaxed">
                                         {useSentenceLevelHighlight
                                             ? buildSentenceHighlightedKnowledgeNodes(plainTextForLink, subtitleForSourceLine(seg.sourceLine), `mdk-active-${i}`, seg.sourceLine)
-                                            : buildKnowledgeLinkedNodes(plainTextForLink, `mdk-${i}`)}
+                                            : buildKnowledgeLinkedNodes(plainTextForLink, `mdk-${i}`, seg.sourceLine)}
                                     </div>
                                 ) : (
                                     <div dangerouslySetInnerHTML={{ __html: html }} />
