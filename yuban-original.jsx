@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.369 · reviewed-sentence-joins";
+const APP_VERSION = "v5.370 · preserve-complete-reference-cues";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7355,8 +7355,12 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
         const sentences=getUnicodeReferenceSentences(source);
         const contentStart=({index,text})=>index+text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length;
         const firstSentence=sentences.findIndex(sentence=>contentStart(sentence)===first.start);
-        const lastSentence=sentences.findIndex(({index,text})=>end>=index && end<index+text.length &&
-            /^\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(source.slice(end,index+text.length)));
+        const lastSentence=sentences.findIndex(({index,text})=>{
+            const terminal=/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*$/u.exec(text.trimEnd());
+            // Some alignment methods include the source punctuation in the
+            // matched range and others stop at the last word.
+            return terminal && end>=index+terminal.index && end<=index+terminal.index+terminal[0].length;
+        });
         if(firstSentence<0 || lastSentence<firstSentence)return false;
         if(firstSentence===lastSentence)return true;
 

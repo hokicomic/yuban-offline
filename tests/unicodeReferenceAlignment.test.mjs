@@ -145,6 +145,31 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         assert.equal(group([cues[0],{...cues[1],start:5},cues[2],cues[3]]).length,4,'keep a timing gap outside the sentence');
         assert.equal(group([cues[0],{...cues[1],text:cues[1].text.replace('今日','25日')},cues[2],cues[3]]).length,4,'do not merge conflicting dates');
     });
+    test('complete-sentence mode keeps an existing aligned merge when the source range includes the terminal: '+file,()=>{
+        const parts=[
+            'Alberto Nunes Frejó, the likely incoming Prime Minister, said his priority will be',
+            'resolving the migrant crisis in Ceuta, a Spanish territory abutting Morocco in',
+            'North Africa.'
+        ];
+        const ref=parts.join(' ').replace('Nunes Frejó','Núñez Feijóo').replace('Prime Minister','prime minister').replace('North Africa','north Africa');
+        const next='Up to 100,000 migrants poured into the exclave in July and thousands still remain.';
+        const cues=parts.map((text,i)=>({text,start:[32.84,38.62,43.56][i],end:[38.62,43.56,44.24][i]}));
+        const nextCue={text:next,start:44.24,end:50.9};
+        const smart={text:parts.join(' '),start:32.84,end:44.24};
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\nThe party won the most seats. '+ref+' '+next);
+        const resolver=api.createSubtitleReferenceResolver(index);
+        const off=resolver.resolveInTimeline([smart,nextCue],0);
+        assert.equal(off.ranges[0].text,ref,'aligned range includes the sentence terminal');
+        const grouped=api.groupSubtitlesByReferenceSentences([...cues,nextCue],index,[smart,nextCue]);
+        assert.equal(grouped.length,2);
+        assert.equal(grouped[0].start,smart.start);
+        assert.equal(grouped[0].end,smart.end);
+        assert.equal(grouped[0].text,smart.text);
+        assert.equal(grouped[1],nextCue);
+        const on=resolver.resolveInTimeline(grouped,0);
+        assert.equal(on.reviewDifferences.length,off.reviewDifferences.length);
+        assert.equal(api.applySubtitleReferencePreference(on).text,api.applySubtitleReferencePreference(off).text);
+    });
     test('reviewed grouping keeps whitespace and combining marks in RTL sentences: '+file,()=>{
         const first='هذه جملة طويلة من الكتاب لنختبر',tail='مطابقة النص بشكل صحيح مع باقي المحتوى؟';
         const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+first+' '+tail);
