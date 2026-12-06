@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.370 · preserve-complete-reference-cues";
+const APP_VERSION = "v5.371 · anchored-headings-and-possessives";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7098,6 +7098,15 @@ const buildSubtitleReferenceCaseEdit = (raw, word, reference) => {
     return {start:word.start,end:word.end,from,to:text,text,kind:'case'};
 };
 
+// English possessive apostrophe placement changes grammatical number.
+// Identical letters help locate the source, but the correction needs a choice.
+const getEnglishSubtitlePossessive = (text, word) => {
+    const token=text.slice(word.start,word.end);
+    if (/^\p{L}+['’]s$/iu.test(token))return {key:word.key.replace("'",''),plural:false,end:word.end};
+    if (/^\p{L}+s$/iu.test(token) && /['’]/u.test(text[word.end] || ''))return {key:word.key,plural:true,end:word.end+1};
+    return null;
+};
+
 const buildSubtitleReferenceOmission = (raw, previous, next, referencePrevious, missing, referenceNext, lineTexts) => {
     let at = next.start, text = missing.text + ' ';
     if (previous && referencePrevious?.key === previous.key && referenceNext?.key === next.key &&
@@ -8252,6 +8261,16 @@ const createSubtitleReferenceResolver = searchIndex => {
                         if(edit)caseEdits.push(edit);
                         exact++; consumed.push(ref); i++; j++; continue;
                     }
+                    if (phraseReviews.length<2 && i+4<words.length && [1,2,3,4].every(offset=>words[i+offset].key===tokens[j+offset]?.key)) {
+                        const source=lineTexts.get(ref.sourceLine);
+                        const spoken=getEnglishSubtitlePossessive(raw,word),written=getEnglishSubtitlePossessive(source,ref);
+                        if(spoken && written && spoken.key===written.key && spoken.plural!==written.plural){
+                            const text=source.slice(ref.start,written.end);
+                            const edit={start:word.start,end:spoken.end,text,from:raw.slice(word.start,spoken.end),to:text,kind:'spelling'};
+                            phraseReviews.push({side:'difference',text:`${edit.from} → ${edit.to}`,edit,requiresConfirmation:true});
+                            consumed.push({...ref,end:written.end});i++;j++;continue;
+                        }
+                    }
                     const span=getSubtitleReferenceSpanMatch(words,i,tokens,j,lineTexts,raw);
                     if(span?.equivalent){exact+=Math.max(span.rawCount,span.refCount);consumed.push(...tokens.slice(j,j+span.refCount));i+=span.rawCount;j+=span.refCount;continue;}
                     if(span && !span.equivalent && span.rawCount!==span.refCount && phraseReviews.length<2) {
@@ -8569,10 +8588,49 @@ const createSubtitleReferenceResolver = searchIndex => {
         }
         return true;
     };
+    const resolveOpeningHeading = (cue,nextCue) => {
+        if(!nextCue || cue.text.length>120 || /\p{Sentence_Terminal}/u.test(cue.text))return null;
+        const next=resolve(nextCue);
+        const body=next.ranges[0];
+        if(!next.trusted || !body || normalizeSubtitleUnicode(lineTexts.get(body.sourceLine).slice(0,body.start)).key ||
+            normalizeSubtitleUnicode(next.raw).key!==normalizeSubtitleUnicode(next.referenceText).key)return null;
+        const headingLine=line=>{
+            const text=lineTexts.get(line)?.trim() || '';
+            if(!text || text.length>80 || /\p{Sentence_Terminal}/u.test(text))return '';
+            return text;
+        };
+        // A compact metadata line (e.g. a dateline) may sit between the
+        // opening title and the first independently aligned body cue.
+        let titleLine=body.sourceLine-1;
+        const metadata=headingLine(titleLine);
+        if(metadata && metadata.length<=48 && /\p{N}/u.test(metadata))titleLine--;
+        const title=headingLine(titleLine);
+        if(!title)return null;
+        const key=normalizeSubtitleUnicode(cue.text).key;
+        const parents=[];
+        for(let line=titleLine-1;line>=Math.max(0,titleLine-8);line--){
+            if(!lineTexts.has(line))continue;
+            const parent=headingLine(line);
+            if(!parent)break;
+            if(normalizeSubtitleUnicode(parent+' '+title).key===key)parents.push(line);
+        }
+        if(parents.length!==1)return null;
+        const ranges=[parents[0],titleLine].map(sourceLine=>{
+            const raw=lineTexts.get(sourceLine),text=raw.trim(),start=raw.indexOf(text);
+            return {sourceLine,start,end:start+text.length,text};
+        });
+        return {raw:cue.text,text:cue.text,changed:false,aligned:true,trusted:true,edits:[],ranges,
+            referenceText:cue.text,boundaryOmissions:[],alignmentMethod:'opening_heading'};
+    };
     const resolveInTimeline = (cues,index,options={}) => {
         const cue=cues[index];
         const local=resolveWithNeighbours(cue,cues[index-1],cues[index+1],options);
-        if(!cue || (local.aligned && resolve(cue).aligned))return local;
+        if(!cue)return local;
+        if(index===0 && (!local.aligned || local.ranges.length>1)){
+            const heading=resolveOpeningHeading(cue,cues[1]);
+            if(heading)return heading;
+        }
+        if(local.aligned && resolve(cue).aligned)return local;
         const origins=exactPositions(cue);
         if(origins.length<2)return local;
 

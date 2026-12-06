@@ -145,6 +145,52 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
         assert.equal(group([cues[0],{...cues[1],start:5},cues[2],cues[3]]).length,4,'keep a timing gap outside the sentence');
         assert.equal(group([cues[0],{...cues[1],text:cues[1].text.replace('今日','25日')},cues[2],cues[3]]).length,4,'do not merge conflicting dates');
     });
+    test('an opening cue can match separated headings through the real article opening: '+file,()=>{
+        const parent='World Desk',title='Politics',body='Spain’s Socialist Party lost a general election, bringing an end to eight years in power.';
+        const open={text:parent+', '+title,start:2.18,end:4.98};
+        const first={text:body,start:6.56,end:12.58};
+        const ref=[parent,'Books','','An earlier section','An earlier unrelated sentence.', '',parent,title,'Business','Cartoon','',title,'Dec 3rd 2026',body].join('\n');
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref);
+        const resolver=api.createSubtitleReferenceResolver(index);
+        for(const cues of [[open,first],api.groupSubtitlesByReferenceSentences([open,first],index)]){
+            const result=resolver.resolveInTimeline(cues,0);
+            assert.equal(result.alignmentMethod,'opening_heading');
+            assert.equal(result.ranges.map(r=>r.sourceLine).join(','),'7,12');
+            assert.equal(api.applySubtitleReferencePreference(result).text,open.text);
+            assert.deepEqual([cues[0].start,cues[0].end],[2.18,4.98]);
+        }
+        assert.notEqual(resolver.resolveInTimeline([open,{...first,text:'An unrelated cue starts here.'}],0).alignmentMethod,'opening_heading');
+        assert.notEqual(engine(ref+'\n'+body).resolveInTimeline([open,first],0).alignmentMethod,'opening_heading','a repeated opening cannot certify a title');
+        const japanese=engine('第一部\n案内\nニュース\n２０２６年１２月\n新しい看板は電気で光ります。');
+        const ja=japanese.resolveInTimeline([{...open,text:'第一部、ニュース'},{...first,text:'新しい看板は電気で光ります。'}],0);
+        assert.equal(ja.alignmentMethod,'opening_heading');
+        assert.equal(ja.ranges.map(r=>r.text).join(','),'第一部,ニュース');
+    });
+    test('apostrophe placement can locate full English possessives while preserving the spoken number: '+file,()=>{
+        const a="The Emirati's withdrawal is a blow to America's half-hearted efforts to reach a";
+        const b='peace deal.';
+        const source='The Emiratis’ withdrawal is a blow to America’s half-hearted efforts to reach a peace deal.';
+        const previous='The UAE has been accused of supporting the group, which the UAE denies.';
+        const next='Thousands of people fled their homes as rebels advanced on strategic cities.';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+previous+' '+source+'\n'+next);
+        const cues=[{text:a,start:323.72,end:328.40},{text:b,start:328.40,end:328.98}];
+        const smart={text:a+' '+b,start:323.72,end:328.98};
+        const resolver=api.createSubtitleReferenceResolver(index);
+        for(const timeline of [[smart],api.groupSubtitlesByReferenceSentences(cues,index,[smart])]){
+            assert.equal(timeline.length,1);
+            const match=resolver.resolveInTimeline(timeline,0);
+            assert.equal(match.ranges[0].text,source.slice(0,-1));
+            const [review]=match.reviewDifferences;
+            assert.equal(review.edit.to,'Emiratis’');
+            assert.equal(review.requiresConfirmation,true);
+            assert.equal(api.applySubtitleReferencePreference(match).text,smart.text);
+            assert.match(api.applySubtitleReferencePreference(match,new Set([review.signature])).text,/^The Emiratis’ withdrawal/u);
+            assert.deepEqual([timeline[0].start,timeline[0].end],[323.72,328.98]);
+        }
+        const reversed=engine(smart.text).resolve({text:source});
+        assert.equal(reversed.reviewDifferences[0].edit.to,"Emirati's");
+        assert.equal(reversed.reviewDifferences[0].requiresConfirmation,true);
+    });
     test('complete-sentence mode keeps an existing aligned merge when the source range includes the terminal: '+file,()=>{
         const parts=[
             'Alberto Nunes Frejó, the likely incoming Prime Minister, said his priority will be',
