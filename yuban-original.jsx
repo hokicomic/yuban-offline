@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.373 · persistent-wrong-word-review";
+const APP_VERSION = "v5.374 · optional-wrong-word-review";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -12884,7 +12884,7 @@ export default function GeminiPlayer() {
     useEffect(()=>{
         try { localStorage.setItem('yuban-review-wrong-words-only',String(reviewWrongWordsOnly)); } catch (_) {}
     },[reviewWrongWordsOnly]);
-    const currentReviewPracticeEntry=getReviewPlaybackEntry(subtitles,reviewOnly ? reviewSession?.document : null,currentIndex,reviewPracticeEntry);
+    const currentReviewPracticeEntry=reviewOnly && !isEchoMode ? getReviewPlaybackEntry(subtitles,reviewSession?.document,currentIndex,reviewPracticeEntry) : null;
     useEffect(()=>{
         if(reviewOnly && currentReviewPracticeEntry && currentReviewPracticeEntry!==reviewPracticeEntry)setReviewPracticeEntry(currentReviewPracticeEntry);
     },[reviewOnly,currentReviewPracticeEntry,reviewPracticeEntry]);
@@ -25697,9 +25697,22 @@ ${userQ}`;
                                                     setReviewRevealKey(n=>n+1);
                                                     setCaptionPopover(previous=>previous?.type==='review'?null:{type:'review',anchor});
                                                 }} className="whitespace-nowrap text-blue-700 disabled:opacity-40">錯題複習（{reviewSession?.document.entries.filter(entry=>!entry.mastered).length || 0}）</button>
-                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
-                                                <input type="checkbox" checked={reviewWrongWordsOnly} onChange={event=>setReviewWrongWordsOnly(event.target.checked)} />只重答錯字
-                                            </label>
+                                            {!isEchoMode && <>
+                                                <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                                                    <input type="checkbox" checked={reviewOnly} onChange={event=>{
+                                                        cancelWorkerTimer({preservePlayback:true});
+                                                        isWaitingShadowRef.current=false;
+                                                        setIsWaitingShadow(false);
+                                                        setShadowCountdown(0);
+                                                        reviewPlaybackRef.current.pending=null;
+                                                        setReviewNotice('');
+                                                        setReviewOnly(event.target.checked);
+                                                    }} />篩錯題
+                                                </label>
+                                                {reviewOnly && <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                                                    <input type="checkbox" checked={reviewWrongWordsOnly} onChange={event=>setReviewWrongWordsOnly(event.target.checked)} />只重答錯字
+                                                </label>}
+                                            </>}
                                         </div>
                                         <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
                                             <input type="checkbox" checked={showStudyNotes} aria-controls="subtitle-study-notes" onChange={event=>setShowStudyNotes(event.target.checked)} />學習筆記
@@ -26005,7 +26018,6 @@ ${userQ}`;
                                 <button onClick={handleNextPlaybackControl} aria-keyshortcuts="/" title={playbackMode === 'continuous' && !reviewOnly ? '前進 10 秒' : '下一句'} className="flex flex-col items-center gap-0.5 text-gray-600 hover:text-black"><SkipForward size={18} /><span className="text-[9px]">{playbackMode === 'continuous' && !reviewOnly ? '進10秒' : '下句'}</span></button>
                             </div>
                             <div className="ml-auto flex flex-wrap items-center justify-end gap-1" aria-label="播放模式與練習" data-subtitle-focus-restore>
-                                <label className="inline-flex items-center gap-1 text-xs text-amber-700 shrink-0"><input type="checkbox" checked={reviewOnly} onChange={event=>{cancelWorkerTimer({preservePlayback:true});isWaitingShadowRef.current=false;setIsWaitingShadow(false);setShadowCountdown(0);reviewPlaybackRef.current.pending=null;setReviewNotice('');setReviewOnly(event.target.checked);}}/>篩錯題<span>（{reviewIndices.length}）</span></label>
                                 <button onClick={() => { const modes = ['single', 'all', 'none']; setLoopMode(modes[(modes.indexOf(loopMode) + 1) % modes.length]); }} className={`flex flex-col items-center gap-0.5 px-2 py-1 rounded transition-colors ${loopMode !== 'none' ? 'text-blue-600 bg-blue-50' : 'text-gray-400'}`}>
                                     {loopMode === 'single' && <><Repeat1 size={16} /><span className="text-[9px]">單句</span></>}
                                     {loopMode === 'all' && <><Repeat size={16} /><span className="text-[9px]">全部</span></>}
@@ -26154,7 +26166,6 @@ ${userQ}`;
                                 </button>
                             </div>
                             <div className="ml-auto flex flex-wrap items-center justify-end gap-1" aria-label="播放模式與練習" data-subtitle-focus-restore>
-                                <label className="inline-flex items-center gap-1 text-xs text-amber-700 shrink-0"><input type="checkbox" checked={reviewOnly} onChange={event=>{cancelWorkerTimer({preservePlayback:true});isWaitingShadowRef.current=false;setIsWaitingShadow(false);setShadowCountdown(0);reviewPlaybackRef.current.pending=null;setReviewNotice('');setReviewOnly(event.target.checked);}}/>篩錯題<span>（{reviewIndices.length}）</span></label>
                             <div className="flex items-center gap-1 shrink-0">
                                 <button
                                     type="button"

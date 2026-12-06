@@ -34,5 +34,25 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.ok(render('modal').props.className.includes('flex-wrap'), 'modal layout remains unchanged');
         assert.match(source, /px-3 py-0\.5 border-b border-gray-100 bg-white shrink-0 min-w-0/);
     });
+    test('wrong-word review is a child option of the review filter: ' + file, async () => {
+        const start = source.indexOf('<div role="group" aria-label="錯題複習"');
+        const end = source.indexOf('</div>', start) + '</div>'.length;
+        const jsx = source.slice(start, end);
+        const compiled = await transform(`(reviewOnly, reviewWrongWordsOnly) => (${jsx});`, { loader:'jsx', format:'cjs' });
+        const render = vm.runInNewContext(compiled.code, {
+            React, isEchoMode:false, reviewSession:null, captionPopover:null
+        });
+        const inputs = node => Array.isArray(node) ? node.flatMap(inputs)
+            : node?.type === 'input' ? [node] : inputsOfChildren(node);
+        const inputsOfChildren = node => node?.props?.children ? inputs(node.props.children) : [];
+        assert.deepEqual(inputs(render(false,true)).map(input=>input.props.checked),[false]);
+        assert.deepEqual(inputs(render(true,false)).map(input=>input.props.checked),[true,false]);
+        assert.deepEqual(inputs(render(true,true)).map(input=>input.props.checked),[true,true]);
+        const line = source.split('\n').find(line=>line.includes('const currentReviewPracticeEntry='));
+        const context = {reviewOnly:false,isEchoMode:false,subtitles:[],reviewSession:null,currentIndex:0,reviewPracticeEntry:{},
+            getReviewPlaybackEntry:()=>{throw new Error('ordinary playback should never select a focused review entry');}};
+        assert.equal(vm.runInNewContext(line+'\ncurrentReviewPracticeEntry;',context),null);
+    });
+
 }
 
