@@ -113,6 +113,13 @@ export function findReviewCue(subtitles,entry) {
     if(exact>=0)return exact;
     return subtitles.findIndex(s=>s.start<=entry.start+.05&&s.end>entry.start);
 }
+// Keep the chosen review record stable while its cue repeats. Saving
+// attempts can replace that record in the document during playback.
+export function getReviewPlaybackEntry(subtitles, document, index, selected = null) {
+    if (!subtitles[index]) return null;
+    if (selected && findReviewCue(subtitles, selected) === index) return selected;
+    return document?.entries.find(entry => !entry.mastered && findReviewCue(subtitles, entry) === index) || null;
+}
 export function getReviewPlaybackIndices(subtitles,document) {
     return [...new Set((document?.entries || []).filter(entry=>!entry.mastered).map(entry=>findReviewCue(subtitles,entry)).filter(index=>index>=0))].sort((a,b)=>a-b);
 }

@@ -784,6 +784,13 @@ function findReviewCue(subtitles,entry) {
     if(exact>=0)return exact;
     return subtitles.findIndex(s=>s.start<=entry.start+.05&&s.end>entry.start);
 }
+// Keep the chosen review record stable while its cue repeats. Saving
+// attempts can replace that record in the document during playback.
+function getReviewPlaybackEntry(subtitles, document, index, selected = null) {
+    if (!subtitles[index]) return null;
+    if (selected && findReviewCue(subtitles, selected) === index) return selected;
+    return document?.entries.find(entry => !entry.mastered && findReviewCue(subtitles, entry) === index) || null;
+}
 function getReviewPlaybackIndices(subtitles,document) {
     return [...new Set((document?.entries || []).filter(entry=>!entry.mastered).map(entry=>findReviewCue(subtitles,entry)).filter(index=>index>=0))].sort((a,b)=>a-b);
 }
@@ -954,7 +961,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.372 · retry-wrong-words";
+const APP_VERSION = "v5.373 · persistent-wrong-word-review";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11920,7 +11927,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     },[tokens]);
     const reviewParts=useMemo(()=>{
         const matches=new Map();
-        if(!reviewSubtitleMatches || reviewWordOffset<0 || !reviewEntry?.words.length || reviewEntry.mastered)return matches;
+        if(!reviewSubtitleMatches || reviewWordOffset<0 || !reviewEntry?.words.length || (reviewEntry.mastered && !focusedReviewEntry))return matches;
         const byIndex=new Map(tokens.filter(token=>token.kind==='word').map(token=>[token.index,token]));
         for(const word of reviewEntry.words){
             const token=byIndex.get(word.wordIndex+reviewWordOffset);
@@ -11928,7 +11935,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
             if(part && word.accepted.some(expected=>getSubtitlePracticePartOptions(part).includes(expected)))matches.set(`${token.index}:${part.index}`,word);
         }
         return matches;
-    },[tokens,reviewEntry,reviewWordOffset,reviewSubtitleMatches]);
+    },[tokens,reviewEntry,reviewWordOffset,reviewSubtitleMatches,focusedReviewEntry]);
     // Pin the original review entry for the attempt. A save may update the
     // review list while the learner is still completing this exercise.
     const focused=focusedReviewEntry && reviewParts.size>0 && reviewParts.size===focusedReviewEntry.words.length;
@@ -13795,11 +13802,21 @@ export default function App() {
     const reviewPlaybackRef=useRef({enabled:false,pending:null});
     const [reviewImportedFiles,setReviewImportedFiles]=useState([]);
     const [reviewPracticeKey,setReviewPracticeKey]=useState(0);
-    const [focusedReviewEntry,setFocusedReviewEntry]=useState(null);
-    const openReviewPractice=(entry,onlyWrong=false)=>{
+    const [reviewPracticeEntry,setReviewPracticeEntry]=useState(null);
+    const [reviewWrongWordsOnly,setReviewWrongWordsOnly]=useState(()=>{
+        try { return localStorage.getItem('yuban-review-wrong-words-only') === 'true'; } catch (_) { return false; }
+    });
+    useEffect(()=>{
+        try { localStorage.setItem('yuban-review-wrong-words-only',String(reviewWrongWordsOnly)); } catch (_) {}
+    },[reviewWrongWordsOnly]);
+    const currentReviewPracticeEntry=getReviewPlaybackEntry(subtitles,reviewOnly ? reviewSession?.document : null,currentIndex,reviewPracticeEntry);
+    useEffect(()=>{
+        if(reviewOnly && currentReviewPracticeEntry && currentReviewPracticeEntry!==reviewPracticeEntry)setReviewPracticeEntry(currentReviewPracticeEntry);
+    },[reviewOnly,currentReviewPracticeEntry,reviewPracticeEntry]);
+    const openReviewPractice=entry=>{
         const index=findReviewCue(subtitles,entry);
         if(index<0){setReviewNotice('目前字幕設定找不到此時間，請確認字幕／合句設定');return;}
-        closeCaptionPopover();setSelectedReviewId(entry.id);setFocusedReviewEntry(onlyWrong?entry:null);setReviewNotice('');
+        closeCaptionPopover();setSelectedReviewId(entry.id);setReviewPracticeEntry(entry);setReviewNotice('');
         setReviewRevealKey(n=>n+1);setIsSubtitleBlankMode(true);setReviewPracticeKey(n=>n+1);jumpToSubtitle(index);
     };
     const [reviewNotice,setReviewNotice]=useState('');
@@ -13813,7 +13830,7 @@ export default function App() {
         const session=openReviewSession({document:createReviewDocument(track.subFile.name,content,track.name),folder,
             sidecar:selectedFolderFilesRef.current[filename.toLowerCase()],storage,
             notify:value=>{if(activeReviewRef.current===value)refreshReview(n=>n+1);}});
-        reviewPlaybackRef.current.pending=null;activeReviewRef.current=session;setReviewSession(session);setReviewNotice('');setReviewImportedFiles([]);setSelectedReviewId(null);setFocusedReviewEntry(null);
+        reviewPlaybackRef.current.pending=null;activeReviewRef.current=session;setReviewSession(session);setReviewNotice('');setReviewImportedFiles([]);setSelectedReviewId(null);setReviewPracticeEntry(null);
         void session.ready.then(()=>{if(activeReviewRef.current===session)refreshReview(n=>n+1);if((session.document.entries.length||session.document.referenceDecisions?.length)&&!session.blocked)void session.save();});
     };
 
@@ -14664,8 +14681,8 @@ export default function App() {
         onTime:setCurrentTime,
         stop:()=>{cancelWorkerTimer();playerRef.current?.pause();setIsPlaying(false);setReviewNotice('目前沒有可播放的待複習錯題');},
         jump:index=>{
-            const entry=reviewSession?.document.entries.find(entry=>!entry.mastered&&findReviewCue(subtitles,entry)===index);
-            setSelectedReviewId(entry?.id || null);setFocusedReviewEntry(null);setReviewRevealKey(n=>n+1);
+            const entry=getReviewPlaybackEntry(subtitles,reviewSession?.document,index,reviewPracticeEntry);
+            setSelectedReviewId(entry?.id || null);setReviewPracticeEntry(entry);setReviewRevealKey(n=>n+1);
             if(playbackMode==='continuous'){
                 cancelWorkerTimer({preservePlayback:Boolean(playerRef.current&&!playerRef.current.paused)});
                 setIsWaitingShadow(false);isWaitingShadowRef.current=false;setShadowCountdown(0);
@@ -26596,12 +26613,17 @@ ${userQ}`;
                                 <div data-subtitle-compact-controls className="mb-1 flex shrink-0 flex-wrap items-center justify-between gap-x-3 gap-y-1 text-left text-xs text-slate-600"
                                     onClick={event=>event.stopPropagation()} onChange={restorePlaybackFocusAfterSubtitleCheckbox}>
                                     <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                                        <button type="button" disabled={!reviewSession} aria-expanded={captionPopover?.type==='review' && Boolean(reviewSession)}
-                                            aria-controls="subtitle-review-panel" onClick={event=>{
-                                                const anchor=event.currentTarget;
-                                                setReviewRevealKey(n=>n+1);
-                                                setCaptionPopover(previous=>previous?.type==='review'?null:{type:'review',anchor});
-                                            }} className="whitespace-nowrap text-blue-700 disabled:opacity-40">錯題複習（{reviewSession?.document.entries.filter(entry=>!entry.mastered).length || 0}）</button>
+                                        <div role="group" aria-label="錯題複習" className="inline-flex flex-wrap items-center gap-x-2 gap-y-1">
+                                            <button type="button" disabled={!reviewSession} aria-expanded={captionPopover?.type==='review' && Boolean(reviewSession)}
+                                                aria-controls="subtitle-review-panel" onClick={event=>{
+                                                    const anchor=event.currentTarget;
+                                                    setReviewRevealKey(n=>n+1);
+                                                    setCaptionPopover(previous=>previous?.type==='review'?null:{type:'review',anchor});
+                                                }} className="whitespace-nowrap text-blue-700 disabled:opacity-40">錯題複習（{reviewSession?.document.entries.filter(entry=>!entry.mastered).length || 0}）</button>
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
+                                                <input type="checkbox" checked={reviewWrongWordsOnly} onChange={event=>setReviewWrongWordsOnly(event.target.checked)} />只重答錯字
+                                            </label>
+                                        </div>
                                         <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
                                             <input type="checkbox" checked={showStudyNotes} aria-controls="subtitle-study-notes" onChange={event=>setShowStudyNotes(event.target.checked)} />學習筆記
                                         </label>
@@ -26633,7 +26655,7 @@ ${userQ}`;
                                     </div>
                                 </div>
                                 <SubtitlePractice key={reviewPracticeKey}
-                                    focusedReviewEntry={focusedReviewEntry && findReviewCue(subtitles,focusedReviewEntry)===currentIndex ? focusedReviewEntry : null}
+                                    focusedReviewEntry={reviewWrongWordsOnly && currentReviewPracticeEntry?.words.length ? currentReviewPracticeEntry : null}
                                     reviewTarget={reviewSession?.document.entries.find(entry=>entry.id===selectedReviewId && findReviewCue([subtitles[currentIndex]].filter(Boolean),entry)===0) || reviewSession?.document.entries.find(entry=>!entry.mastered && (entry.originalText===subtitles[currentIndex]?.text && Math.abs(entry.start-Number(subtitles[currentIndex]?.start))<.05 || subtitles[currentIndex]?.sourceCues?.some(cue=>cue.text===entry.originalText && Math.abs(cue.start-entry.start)<.05)))} reviewContext={reviewSession} onReviewRecord={onReviewRecord} subtitle={subtitles[currentIndex]} text={subtitleDisplayText} language={trackLanguage}
                                     furiganaSettings={furiganaSettings}
                                     furiganaReferenceRanges={currentSubtitlePresentation?.aligned ? currentSubtitlePresentation.ranges : null}
@@ -26690,8 +26712,6 @@ ${userQ}`;
                                     <div className="mt-1">
                                         {reviewSession.document.entries.filter(e=>!reviewOnlyPending||!e.mastered).map(entry=><div key={`${entry.id}:${reviewRevealKey}`} data-review-selected={selectedReviewId===entry.id || undefined} className={`border-t border-l-4 px-2 py-1 flex flex-wrap gap-x-2 gap-y-1 items-baseline ${selectedReviewId===entry.id?'border-l-blue-500 bg-blue-50':'border-l-transparent'}`}>
                                             <button type="button" className="text-blue-700" aria-current={selectedReviewId===entry.id?'true':undefined} onClick={()=>openReviewPractice(entry)}>{formatTime(entry.start)} 複習</button>
-                                            {!entry.mastered && entry.words.length>0 && <button type="button" className="text-blue-700 rounded border border-blue-200 px-1.5"
-                                                onClick={()=>openReviewPractice(entry,true)}>只重答錯字</button>}
                                             {selectedReviewId===entry.id && <span className="text-blue-700 font-semibold">目前複習</span>}
                                             <span className="inline-flex flex-wrap gap-1">{entry.words.map((word,index)=><SubtitleReviewWord key={word.key} word={word} number={index+1}/>)}</span>
                                             <span className="text-slate-500">{entry.attempts.length} 次 · {entry.mastered?'已掌握':'待複習'}</span>

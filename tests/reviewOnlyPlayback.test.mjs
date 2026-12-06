@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {getReviewPlaybackIndices,stepReviewIndex,tickReviewPlayback} from '../subtitleReview.js';
+import {getReviewPlaybackEntry,getReviewPlaybackIndices,stepReviewIndex,tickReviewPlayback} from '../subtitleReview.js';
 const subtitles=Array.from({length:6},(_,i)=>({start:i*10,end:i*10+5,text:'Sentence '+i}));
 const state=()=>{
     const jumps=[],times=[];let stops=0;
@@ -46,4 +46,25 @@ test('unfinished media seeks, pauses and disabled filters never trigger unexpect
 });
 test('a playing cue outside the group is redirected to a real review cue, without sequential leakage',()=>{
     const s=state();s.currentIndex=2;s.player.currentTime=21;tickReviewPlayback(s);assert.deepEqual(s.jumps,[3]);
+});
+
+test('single-cue repeats keep the selected mistake snapshot through a save and next-cue playback selects its own mistakes',()=>{
+    const first={id:'first',start:10,originalText:subtitles[1].text,words:[{key:'1:0'}]};
+    const next={id:'next',start:30,originalText:subtitles[3].text,words:[{key:'0:0'}]};
+    let document={entries:[first,next]};
+    let selected=getReviewPlaybackEntry(subtitles,document,1);
+    const s=state();
+    s.mode='sentence';s.loop='single';
+    s.jump=index=>{selected=getReviewPlaybackEntry(subtitles,document,index,selected);};
+    assert.equal(selected,first);
+    document={entries:[{...first,words:[{key:'1:0',typed:'another attempt'}]},next]};
+    for(let repeat=0;repeat<2;repeat++){
+        s.player.currentTime=15;tickReviewPlayback(s);
+        assert.equal(selected,first,'looping must keep the same snapshot and its blanks');
+        s.player.currentTime=11;tickReviewPlayback(s);
+    }
+    s.loop='all';s.player.currentTime=15;tickReviewPlayback(s);
+    assert.equal(selected,next);
+    assert.equal(getReviewPlaybackEntry(subtitles,null,3,next),next,'manual review also survives a replay');
+    assert.equal(getReviewPlaybackEntry(subtitles,null,4,next),null,'other cues cannot inherit the selected snapshot');
 });
