@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.371 · anchored-headings-and-possessives";
+const APP_VERSION = "v5.372 · retry-wrong-words";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10808,7 +10808,8 @@ const updateSubtitlePracticeAnswer = (word, previous, partIndex, value, composin
         confirmedValues[partIndex]=values[partIndex];
     }
     const revealed = !composing && /[?？]/u.test(value);
-    return { values: revealed ? word.parts.filter(part => part.kind === 'letters').map(part => part.text) : values, revealed, composing: Boolean(composing), confirmedValues };
+    if(revealed)for(const part of word.parts)if(part.kind==='letters')values[part.index]=part.text;
+    return { values, revealed, composing: Boolean(composing), confirmedValues };
 };
 const isSubtitlePracticeAnswerCorrect = (word, answer) => !answer?.revealed && !answer?.composing && word.parts
     .filter(part => part.kind === 'letters')
@@ -10955,7 +10956,7 @@ const createPlaybackShortcutHandler = getState => {
 };
 
 
-const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, fontSize, textRef, autoFocusEnabled = true, correction = null, contextNameHints = null, reviewContext = null, onReviewRecord = null, reviewTarget = null, furiganaSettings = null, furiganaReferenceRanges = null, correctionOptions, onCorrectionClick }) => {
+const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, fontSize, textRef, autoFocusEnabled = true, correction = null, contextNameHints = null, reviewContext = null, onReviewRecord = null, reviewTarget = null, focusedReviewEntry = null, furiganaSettings = null, furiganaReferenceRanges = null, correctionOptions, onCorrectionClick }) => {
     const answerCache = useRef(new WeakMap());
     const advanceFocusRef = useRef(null);
     const composingBlankRef = useRef(null);
@@ -10971,17 +10972,20 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     const source = String(text || '');
     const showCaptionRuby = !blankMode && /^ja/i.test(language || '') && furiganaSettings?.enabled;
     const reviewAnchors = useMemo(()=>blankMode?[]:getSubtitleReviewAnchors(correction,correctionOptions,source),[blankMode,correction,correctionOptions,source]);
+    const reviewEntry=focusedReviewEntry || reviewTarget;
+    const reviewSubtitleMatches=reviewEntry && ((reviewEntry.originalText===subtitle?.text && Math.abs(reviewEntry.start-Number(subtitle?.start))<.05) ||
+        subtitle?.sourceCues?.some(cue=>cue.text===reviewEntry.originalText && Math.abs(cue.start-reviewEntry.start)<.05));
     const reviewWordOffset = useMemo(() => {
-        if(!reviewTarget)return -1;
+        if(!reviewEntry)return -1;
         const words = value => tokenizeSubtitlePractice(value, language)
             .filter(token => token.kind === 'word')
             .map(token => token.parts.filter(part => part.kind === 'letters').map(part => part.text).join('').normalize('NFKC').toLowerCase());
-        const expected=words(reviewTarget.displayText),actual=words(source),matches=[];
+        const expected=words(reviewEntry.displayText),actual=words(source),matches=[];
         if(!expected.length)return -1;
         for(let i=0;i+expected.length<=actual.length;i++)
             if(expected.every((word,j)=>word===actual[i+j]))matches.push(i);
         return matches.length===1?matches[0]:-1;
-    }, [reviewTarget?.displayText, source, language]);
+    }, [reviewEntry?.displayText, source, language]);
     const nameHints = useMemo(() => ({
         names:[...(Array.isArray(contextNameHints)?contextNameHints:contextNameHints?.names || []), ...(correction?.edits?.filter(edit => edit.kind === 'name').map(edit => edit.to || edit.text) || []), ...(correction?.referenceNames || [])],
         ordinaryWords:Array.isArray(contextNameHints)?undefined:contextNameHints?.ordinaryWords
@@ -10993,11 +10997,30 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
             for(const part of token.parts){if(part.kind==='letters')offsets[`${token.index}:${part.index}`]=at;at+=part.text.length;}}
         return offsets;
     },[tokens]);
-    const displayTokens = useMemo(() => buildSubtitlePracticeDeletionDisplay(tokens,source,correction?.text===source?getSubtitleCorrectionDeletionMarkers(correction):[]), [tokens,source,correction]);
-    const answerSignature = useMemo(() => JSON.stringify(tokens.map(token => token.kind === 'word' ? token.parts.map(part => [part.text,part.accepted]) : null)), [tokens]);
+    const reviewParts=useMemo(()=>{
+        const matches=new Map();
+        if(!reviewSubtitleMatches || reviewWordOffset<0 || !reviewEntry?.words.length || reviewEntry.mastered)return matches;
+        const byIndex=new Map(tokens.filter(token=>token.kind==='word').map(token=>[token.index,token]));
+        for(const word of reviewEntry.words){
+            const token=byIndex.get(word.wordIndex+reviewWordOffset);
+            const part=token?.parts.find(part=>part.kind==='letters' && part.index===word.partIndex);
+            if(part && word.accepted.some(expected=>getSubtitlePracticePartOptions(part).includes(expected)))matches.set(`${token.index}:${part.index}`,word);
+        }
+        return matches;
+    },[tokens,reviewEntry,reviewWordOffset,reviewSubtitleMatches]);
+    // Pin the original review entry for the attempt. A save may update the
+    // review list while the learner is still completing this exercise.
+    const focused=focusedReviewEntry && reviewParts.size>0 && reviewParts.size===focusedReviewEntry.words.length;
+    const practiceTokens=useMemo(()=>focused ? tokens.map(token=>{
+        if(token.kind!=='word')return token;
+        const parts=token.parts.map(part=>part.kind==='letters' && !reviewParts.has(`${token.index}:${part.index}`) ? {...part,kind:'literal'} : part);
+        return parts.some(part=>part.kind==='letters') ? {...token,parts} : {kind:'literal',text:parts.map(part=>part.text).join('')};
+    }) : tokens,[tokens,focused,reviewParts]);
+    const displayTokens = useMemo(() => buildSubtitlePracticeDeletionDisplay(practiceTokens,source,correction?.text===source?getSubtitleCorrectionDeletionMarkers(correction):[]), [practiceTokens,source,correction]);
+    const answerSignature = useMemo(() => JSON.stringify(practiceTokens.map(token => token.kind === 'word' ? [token.index,token.parts.map(part => [part.kind,part.text,part.accepted])] : null)), [practiceTokens]);
     const cached = subtitle ? answerCache.current.get(subtitle) : null;
     const answers = cached?.text === source && cached.signature === answerSignature ? cached.answers : {};
-    const progress = getSubtitlePracticeProgress(tokens, answers);
+    const progress = getSubtitlePracticeProgress(practiceTokens, answers);
     const reviewDraftRef=useRef(null);
     const flushPracticeReview=draft=>{
         if(!draft?.touched || !draft.session || !onReviewRecord)return;
@@ -11010,29 +11033,31 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                 if(answer?.composing || (answer?.revealed && !(key in draft.beforeReveal)))continue;
                 if(answer?.revealed || (typed && !isSubtitlePracticePartAccepted(part,typed,answer?.confirmedValues?.[part.index]))){
                     const before=draft.beforeReveal[key] ?? typed;
+                    const saved=draft.reviewParts?.get(key);
                     words.push({key,text:part.text,wordIndex:word.index,partIndex:part.index,start:offset,end:offset+text.length,
-                        typed:answer?.revealed?before:typed,accepted:getSubtitlePracticePartOptions(part),
+                        accepted:getSubtitlePracticePartOptions(part),...saved,typed:answer?.revealed?before:typed,
                         reason:answer?.revealed?(before.trim()?'revealed-after-attempt':'revealed-empty'):'unfinished'});
                 }
             }
             offset+=text.length;
         }
         const progress=getSubtitlePracticeProgress(draft.tokens,draft.answers);
-        onReviewRecord(draft.session,{attemptId:draft.id,start:draft.subtitle.start,end:draft.subtitle.end,
-            originalText:String(draft.subtitle.text || ''),displayText:draft.source,words,
-            coveredCues:draft.subtitle.sourceCues?.map(cue=>({text:cue.text,start:cue.start})),
+        const entry=draft.focusedEntry;
+        onReviewRecord(draft.session,{attemptId:draft.id,start:entry?.start ?? draft.subtitle.start,end:entry?.end ?? draft.subtitle.end,
+            originalText:entry?.originalText ?? String(draft.subtitle.text || ''),displayText:entry?.displayText ?? draft.source,words,
+            coveredCues:entry ? undefined : draft.subtitle.sourceCues?.map(cue=>({text:cue.text,start:cue.start})),
             completedWithoutHints:progress.done && progress.hints===0});
     };
     React.useEffect(()=>{
         if(!subtitle || !blankMode || !reviewContext)return;
-        const draft={id:globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,subtitle,source,tokens,
-            session:reviewContext,answers:{},beforeReveal:{},touched:false};
+        const draft={id:globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random()}`,subtitle,source,tokens:practiceTokens,focusedEntry:focused ? focusedReviewEntry : null,
+            reviewParts:focused ? reviewParts : null,session:reviewContext,answers:{},beforeReveal:{},touched:false};
         reviewDraftRef.current=draft;
         const persist=()=>flushPracticeReview(draft);
         const hide=()=>{if(document.visibilityState==='hidden')persist();};
         window.addEventListener('pagehide',persist);window.addEventListener('yuban-review-flush',persist);document.addEventListener('visibilitychange',hide);
         return ()=>{persist();window.removeEventListener('pagehide',persist);window.removeEventListener('yuban-review-flush',persist);document.removeEventListener('visibilitychange',hide);if(reviewDraftRef.current===draft)reviewDraftRef.current=null;};
-    },[subtitle,source,answerSignature,blankMode,reviewContext]);
+    },[subtitle,source,answerSignature,blankMode,reviewContext,focused,focusedReviewEntry]);
     React.useLayoutEffect(() => { composingBlankRef.current = null; committedCompositionRef.current = null; lastBlankTapRef.current = null; handledTouchDoubleRef.current = null; }, [subtitle, source, answerSignature]);
     React.useLayoutEffect(() => {
         if (blankMode && subtitle && autoFocusEnabled) return installSubtitlePracticeFocus(containerRef.current);
@@ -11077,7 +11102,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                 for(const piece of word.parts.filter(piece=>piece.kind==='letters'))
                     draft.beforeReveal[`${word.index}:${piece.index}`]=String(previous[word.index]?.values?.[piece.index] || (piece.index===part.index?value.replace(/[?？]/gu,''):''));
                 flushPracticeReview(draft);
-            } else if(getSubtitlePracticeProgress(tokens,next).done)flushPracticeReview(draft);
+            } else if(getSubtitlePracticeProgress(practiceTokens,next).done)flushPracticeReview(draft);
         }
 
         advanceFocusRef.current = !composing && (next[word.index].revealed || isSubtitlePracticePartAccepted(part, next[word.index].values[part.index],next[word.index].confirmedValues?.[part.index])) ? `${word.index}:${part.index}` : null;
@@ -11093,11 +11118,11 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
         const context = doc.createElement('canvas').getContext('2d');
         if (!context) return;
         context.font = doc.defaultView.getComputedStyle(fields[0]).font;
-        const parts = tokens.filter(token => token.kind === 'word').flatMap(word => word.parts.filter(part => part.kind === 'letters'));
+        const parts = practiceTokens.filter(token => token.kind === 'word').flatMap(word => word.parts.filter(part => part.kind === 'letters'));
         fields.forEach((field, index) => {
             field.style.width = `${Math.ceil(Math.max(context.measureText('00').width, parts[index].accepted ? context.measureText('原字幕：'+(parts[index].accepted[1] || '缺字')).width * 0.55 : 0, ...getSubtitlePracticePartOptions(parts[index]).map(option => Math.max(context.measureText(option).width, context.measureText('0').width * splitSubtitlePracticeGraphemes(option).length * 0.75 * 1.12))) + 8)}px`;
         });
-    }, [tokens, fontSize, blankMode]);
+    }, [practiceTokens, fontSize, blankMode]);
     const nextBlank = event => {
         if (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode===229 || composingBlankRef.current || event.key !== 'Enter') return;
         event.preventDefault();
@@ -11177,11 +11202,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     };
     const renderBlank = (token, part, key) => {
         const answer = answers[token.index];
-        const reviewSubtitleMatches=reviewTarget && ((reviewTarget.originalText===subtitle?.text && Math.abs(reviewTarget.start-Number(subtitle?.start))<.05) ||
-            subtitle?.sourceCues?.some(cue=>cue.text===reviewTarget.originalText && Math.abs(cue.start-reviewTarget.start)<.05));
-        const reviewWord=reviewTarget && !reviewTarget.mastered && reviewSubtitleMatches && reviewWordOffset>=0 &&
-            reviewTarget.words.some(word=>word.wordIndex+reviewWordOffset===token.index && word.partIndex===part.index &&
-                word.accepted.some(expected=>getSubtitlePracticePartOptions(part).includes(expected)));
+        const reviewWord=reviewParts.has(`${token.index}:${part.index}`);
         const value = answer?.values?.[part.index] || '';
         const confirmedShort = answer?.confirmedValues?.[part.index]!==undefined;
         const correct = !answer?.composing && isSubtitlePracticePartAccepted(part, value,answer?.confirmedValues?.[part.index]);
@@ -11304,6 +11325,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                     {copySentenceButton}
                 </p>
             )}
+            {blankMode && focusedReviewEntry && !focused && <p role="status" className="mt-1 text-xs text-amber-700">目前字幕找不到原錯字，已改為全句練習。</p>}
             {copyNotice && copyNotice.subtitle === subtitle && <span role="status" aria-live="polite" className="block mt-1 text-xs text-blue-700">{copyNotice.message}</span>}
             {subtitle && progress.done && (
                 <span role="status" aria-live="polite" className="inline-flex items-center gap-1 mt-2 px-2 py-0.5 rounded-full text-xs font-semibold"
@@ -12855,6 +12877,13 @@ export default function GeminiPlayer() {
     const reviewPlaybackRef=useRef({enabled:false,pending:null});
     const [reviewImportedFiles,setReviewImportedFiles]=useState([]);
     const [reviewPracticeKey,setReviewPracticeKey]=useState(0);
+    const [focusedReviewEntry,setFocusedReviewEntry]=useState(null);
+    const openReviewPractice=(entry,onlyWrong=false)=>{
+        const index=findReviewCue(subtitles,entry);
+        if(index<0){setReviewNotice('目前字幕設定找不到此時間，請確認字幕／合句設定');return;}
+        closeCaptionPopover();setSelectedReviewId(entry.id);setFocusedReviewEntry(onlyWrong?entry:null);setReviewNotice('');
+        setReviewRevealKey(n=>n+1);setIsSubtitleBlankMode(true);setReviewPracticeKey(n=>n+1);jumpToSubtitle(index);
+    };
     const [reviewNotice,setReviewNotice]=useState('');
     const [folderPermissionNotice,setFolderPermissionNotice]=useState('');
     const reviewIndices=useMemo(()=>getReviewPlaybackIndices(subtitles,reviewSession?.document),[subtitles,reviewSession,reviewRevision]);
@@ -12866,7 +12895,7 @@ export default function GeminiPlayer() {
         const session=openReviewSession({document:createReviewDocument(track.subFile.name,content,track.name),folder,
             sidecar:selectedFolderFilesRef.current[filename.toLowerCase()],storage,
             notify:value=>{if(activeReviewRef.current===value)refreshReview(n=>n+1);}});
-        reviewPlaybackRef.current.pending=null;activeReviewRef.current=session;setReviewSession(session);setReviewNotice('');setReviewImportedFiles([]);setSelectedReviewId(null);
+        reviewPlaybackRef.current.pending=null;activeReviewRef.current=session;setReviewSession(session);setReviewNotice('');setReviewImportedFiles([]);setSelectedReviewId(null);setFocusedReviewEntry(null);
         void session.ready.then(()=>{if(activeReviewRef.current===session)refreshReview(n=>n+1);if((session.document.entries.length||session.document.referenceDecisions?.length)&&!session.blocked)void session.save();});
     };
 
@@ -13718,7 +13747,7 @@ export default function GeminiPlayer() {
         stop:()=>{cancelWorkerTimer();playerRef.current?.pause();setIsPlaying(false);setReviewNotice('目前沒有可播放的待複習錯題');},
         jump:index=>{
             const entry=reviewSession?.document.entries.find(entry=>!entry.mastered&&findReviewCue(subtitles,entry)===index);
-            setSelectedReviewId(entry?.id || null);setReviewRevealKey(n=>n+1);
+            setSelectedReviewId(entry?.id || null);setFocusedReviewEntry(null);setReviewRevealKey(n=>n+1);
             if(playbackMode==='continuous'){
                 cancelWorkerTimer({preservePlayback:Boolean(playerRef.current&&!playerRef.current.paused)});
                 setIsWaitingShadow(false);isWaitingShadowRef.current=false;setShadowCountdown(0);
@@ -25687,7 +25716,9 @@ ${userQ}`;
                                         </>}
                                     </div>
                                 </div>
-                                <SubtitlePractice key={reviewPracticeKey} reviewTarget={reviewSession?.document.entries.find(entry=>entry.id===selectedReviewId && findReviewCue([subtitles[currentIndex]].filter(Boolean),entry)===0) || reviewSession?.document.entries.find(entry=>!entry.mastered && (entry.originalText===subtitles[currentIndex]?.text && Math.abs(entry.start-Number(subtitles[currentIndex]?.start))<.05 || subtitles[currentIndex]?.sourceCues?.some(cue=>cue.text===entry.originalText && Math.abs(cue.start-entry.start)<.05)))} reviewContext={reviewSession} onReviewRecord={onReviewRecord} subtitle={subtitles[currentIndex]} text={subtitleDisplayText} language={trackLanguage}
+                                <SubtitlePractice key={reviewPracticeKey}
+                                    focusedReviewEntry={focusedReviewEntry && findReviewCue(subtitles,focusedReviewEntry)===currentIndex ? focusedReviewEntry : null}
+                                    reviewTarget={reviewSession?.document.entries.find(entry=>entry.id===selectedReviewId && findReviewCue([subtitles[currentIndex]].filter(Boolean),entry)===0) || reviewSession?.document.entries.find(entry=>!entry.mastered && (entry.originalText===subtitles[currentIndex]?.text && Math.abs(entry.start-Number(subtitles[currentIndex]?.start))<.05 || subtitles[currentIndex]?.sourceCues?.some(cue=>cue.text===entry.originalText && Math.abs(cue.start-entry.start)<.05)))} reviewContext={reviewSession} onReviewRecord={onReviewRecord} subtitle={subtitles[currentIndex]} text={subtitleDisplayText} language={trackLanguage}
                                     furiganaSettings={furiganaSettings}
                                     furiganaReferenceRanges={currentSubtitlePresentation?.aligned ? currentSubtitlePresentation.ranges : null}
                                     contextNameHints={subtitlePracticeNameHints}
@@ -25742,10 +25773,9 @@ ${userQ}`;
                                     <div className="text-slate-400 break-all">{reviewSession.filename} · 揭曉即記錄；Enter／離開句子記錄已輸入但未完成的字；打字途中不判錯。</div>
                                     <div className="mt-1">
                                         {reviewSession.document.entries.filter(e=>!reviewOnlyPending||!e.mastered).map(entry=><div key={`${entry.id}:${reviewRevealKey}`} data-review-selected={selectedReviewId===entry.id || undefined} className={`border-t border-l-4 px-2 py-1 flex flex-wrap gap-x-2 gap-y-1 items-baseline ${selectedReviewId===entry.id?'border-l-blue-500 bg-blue-50':'border-l-transparent'}`}>
-                                            <button type="button" className="text-blue-700" aria-current={selectedReviewId===entry.id?'true':undefined} onClick={()=>{
-                                                const index=findReviewCue(subtitles,entry);if(index<0){setReviewNotice('目前字幕設定找不到此時間，請確認字幕／合句設定');return;}
-                                                closeCaptionPopover();setSelectedReviewId(entry.id);setReviewNotice('');setReviewRevealKey(n=>n+1);setIsSubtitleBlankMode(true);setReviewPracticeKey(n=>n+1);jumpToSubtitle(index);
-                                            }}>{formatTime(entry.start)} 複習</button>
+                                            <button type="button" className="text-blue-700" aria-current={selectedReviewId===entry.id?'true':undefined} onClick={()=>openReviewPractice(entry)}>{formatTime(entry.start)} 複習</button>
+                                            {!entry.mastered && entry.words.length>0 && <button type="button" className="text-blue-700 rounded border border-blue-200 px-1.5"
+                                                onClick={()=>openReviewPractice(entry,true)}>只重答錯字</button>}
                                             {selectedReviewId===entry.id && <span className="text-blue-700 font-semibold">目前複習</span>}
                                             <span className="inline-flex flex-wrap gap-1">{entry.words.map((word,index)=><SubtitleReviewWord key={word.key} word={word} number={index+1}/>)}</span>
                                             <span className="text-slate-500">{entry.attempts.length} 次 · {entry.mastered?'已掌握':'待複習'}</span>

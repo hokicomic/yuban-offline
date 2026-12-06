@@ -467,6 +467,53 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             reviewTarget:{originalText:'ghost dude',displayText:'ghosted',start:5,mastered:false,words:[{wordIndex:0,partIndex:0,accepted:['ghosted','ghost dude']}]}};
         assert.equal(fields(phraseRender(phrase))[0].props.style.borderBottomColor,'#d97706');
     });
+    test('retrying only recorded blanks fills the other text and finishes the selected cue alone: '+file,()=>{
+        const render=setup(),records=[],text="Hello don't stop.";
+        const original={text,start:2,end:5};
+        const subtitle={text:'An intro. '+text,start:0,end:5,sourceCues:[{text:'An intro.',start:0,end:2},original]};
+        const contraction=api.tokenizeSubtitlePractice(text,'en-US').filter(token=>token.kind==='word')[1];
+        const part=contraction.parts.filter(part=>part.kind==='letters')[1];
+        const word={key:`${contraction.index}:${part.index}`,text:part.text,wordIndex:contraction.index,partIndex:part.index,accepted:[part.text]};
+        const entry={originalText:text,displayText:text,start:2,end:5,words:[word]};
+        const props={...base(),subtitle,text:subtitle.text,autoFocusEnabled:false,focusedReviewEntry:entry,reviewContext:{},
+            onReviewRecord:(_,attempt)=>records.push(attempt)};
+        const nodes=render(props),inputs=fields(nodes);
+        assert.equal(inputs.length,1);
+        assert.equal(inputs[0].props.value,'');
+        assert.ok(nodes.some(node=>node.props?.children==='Hello'));
+        assert.ok(nodes.some(node=>node.props?.children==='stop'));
+        type(inputs[0],part.text);
+        assert.ok(render(props).some(node=>node.props?.['aria-label']==='複製全句'));
+        const completion=records.at(-1);
+        assert.equal(completion.completedWithoutHints,true);
+        assert.equal(completion.originalText,text);
+        assert.equal(completion.start,2);
+        assert.equal(completion.end,5);
+        assert.equal(completion.coveredCues,undefined);
+        assert.equal(completion.words.length,0);
+        const hinted=setup();
+        type(fields(hinted(props))[0],'?');
+        assert.equal(fields(hinted(props))[0].props.value,part.text,'a later part of a contraction reveals at its saved index');
+        assert.equal(records.at(-1).completedWithoutHints,false);
+        assert.equal(records.at(-1).words[0].key,word.key);
+        const fallback=setup()({...props,focusedReviewEntry:{...entry,words:[{...word,accepted:['different']}]}});
+        assert.ok(fields(fallback).length>1);
+        assert.ok(fallback.some(node=>String(node.props?.children).includes('已改為全句練習')));
+    });
+    test('retry mode uses the same segmentation for unspaced and right-to-left subtitles: '+file,()=>{
+        for(const [text,language] of [['小説を読む。','ja'],['السَّلَامُ عَلَيْكُمْ','ar']]){
+            const token=api.tokenizeSubtitlePractice(text,language).filter(item=>item.kind==='word').at(-1);
+            const part=token.parts.find(item=>item.kind==='letters');
+            const subtitle={text,start:0,end:3};
+            const entry={originalText:text,displayText:text,start:0,end:3,
+                words:[{wordIndex:token.index,partIndex:part.index,accepted:[part.text]}]};
+            const render=setup(),props={...base(),text,language,subtitle,focusedReviewEntry:entry};
+            const inputs=fields(render(props));
+            assert.equal(inputs.length,1);
+            type(inputs[0],part.text);
+            assert.ok(render(props).some(node=>node.props?.['aria-label']==='複製全句'));
+        }
+    });
     test('review captures reveal/unfinished phrase answers without counting typing drafts or mutating time: ' + file, () => {
         const render=setup(),records=[],props={...base(),autoFocusEnabled:false,reviewContext:{},onReviewRecord:(session,value)=>records.push(value),
             subtitle:{text:'ghost dude',start:5,end:8},text:'ghosted',correction:{raw:'ghost dude',text:'ghosted',changed:true,
