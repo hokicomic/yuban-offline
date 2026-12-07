@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.377 · complete-ordinal-date-alignment";
+const APP_VERSION = "v5.378 · read-text-with-bookmarks";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -1301,14 +1301,16 @@ const AudioCacheContext = React.createContext({
 const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 
 const KNOWN_KNOWLEDGE_TEXT_RE = /LRC\s*知識點整理|===\s*(?:單字|用語|文法|句型|閱讀|聽力)|@K_HEADER@|\[原文\]|中譯[:：]/i;
-const SUSPICIOUS_BOOKMARK_TEXT_RE = /NSURLBookmark|NSURLError|\bbookmark(?:data)?\b|Macintosh\s*HD|file:\/\/\//i;
+// Binary property lists and bookmark payloads have a header. Words and
+// file URLs inside readable documents carry no file-format information.
+const BINARY_KNOWLEDGE_HEADER_RE = /^(?:bplist00|book[\s\S]{0,3}\x00)/u;
 
 const scoreDecodedKnowledgeCandidate = (text = "") => {
     const s = String(text || "");
     if (!s) return -9999;
     let score = 0;
     if (KNOWN_KNOWLEDGE_TEXT_RE.test(s)) score += 90;
-    if (SUSPICIOUS_BOOKMARK_TEXT_RE.test(s)) score -= 120;
+    if (BINARY_KNOWLEDGE_HEADER_RE.test(s)) score -= 120;
     const replacement = (s.match(/\uFFFD/g) || []).length;
     const ctrl = (s.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g) || []).length;
     score -= replacement * 3;
@@ -1378,8 +1380,7 @@ const decodeArrayBufferBestEffort = (buffer) => {
 const isSuspiciousBinaryKnowledgeText = (text = "") => {
     const s = String(text || "");
     if (!s.trim()) return false;
-    if (/^bplist00/.test(s)) return true;
-    if (SUSPICIOUS_BOOKMARK_TEXT_RE.test(s) && !KNOWN_KNOWLEDGE_TEXT_RE.test(s)) return true;
+    if (BINARY_KNOWLEDGE_HEADER_RE.test(s)) return true;
     const replacement = (s.match(/\uFFFD/g) || []).length;
     const ctrl = (s.match(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g) || []).length;
     return replacement > 24 || ctrl > 16;
