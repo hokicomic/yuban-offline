@@ -289,6 +289,35 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const negated=api.buildKnowledgeOriginalSearchIndex('[原文]\nNot '+full.toLowerCase());
         assert.equal(api.groupSubtitlesByReferenceSentences([{text:full.toLowerCase(),start:1,end:10}],negated)[0].referenceSentencePrefix,undefined,'negation is not silently added');
     });
+    test('complete sentence restores a verified opening alongside ordinary spelling edits: ' + file, () => {
+        const source='Investors worried about Lula’s campaign promise to maintain welfare and other spending hope that Mr Trabuco will bring some fiscal discipline to the government.';
+        const next={text:'The legislature recently passed a bill to constrain some outlays.',start:196.16,end:201.32};
+        const cues=[
+            {text:"worried about Lula's campaign promise to maintain welfare and other spending hoped",start:186.92,end:191.74},
+            {text:'that Mr.',start:191.74,end:192.18},
+            {text:'Trebuco will bring some fiscal discipline to the government.',start:192.36,end:195.18},
+            next
+        ];
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\nThe president chose a banker for the job. '+source+' '+next.text);
+        const group=input=>api.groupSubtitlesByReferenceSentences(input,index);
+        const grouped=group(cues);
+        assert.equal(grouped.length,2);
+        assert.deepEqual([grouped[0].start,grouped[0].end],[186.92,195.18]);
+        assert.equal(grouped[1],next);
+        const raw=cues.slice(0,3).map(cue=>cue.text).join(' ');
+        assert.equal(grouped[0].text,raw);
+        const resolver=api.createSubtitleReferenceResolver(index);
+        const correction=api.applyCompleteSentenceReferencePreference(resolver.resolveInTimeline(grouped,0),grouped[0]);
+        assert.equal(correction.text,source);
+        assert.equal(correction.rawWithCompletedPrefix,'Investors '+raw,'with spelling correction off, only the opening is restored');
+        assert.match(correction.ranges[0].text,/^Investors worried/u);
+        const off={text:raw,start:186.92,end:195.18};
+        const ungrouped=api.applyCompleteSentenceReferencePreference(resolver.resolveInTimeline([off,next],0),off);
+        assert.equal(ungrouped.rawWithCompletedPrefix,undefined);
+        assert.equal(group([cues[0],cues[1],next])[0],cues[0],'never fill a missing remainder or guess its time');
+        const previous={text:'He spoke to Investors',start:184,end:186.92};
+        assert.equal(group([previous,...cues])[1],cues[0],'never duplicate an opening already spoken in the preceding cue');
+    });
     test('joining cues preserves Cold as cold instead of reporting a deletion: ' + file, () => {
         const first='Sleeves on, Vera nods at her reflection and marches to the kitchen, where she gulps down a pint of room-temperature water';
         const tail='cold water, Vera believes, would freeze the fats in your arteries and give you heart disease.';

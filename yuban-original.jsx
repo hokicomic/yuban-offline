@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.374 · optional-wrong-word-review";
+const APP_VERSION = "v5.375 · verified-sentence-openings";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7512,8 +7512,13 @@ const groupWordStrategySubtitles = (cues,index) => {
                 const projection=createSubtitleReferenceResolver({entries:[{sourceLine:0,raw:candidate.text}]}).resolve({text:raw});
                 const mapped=projection.ranges;
                 const referenceWords=tokenizeSubtitleReferenceWords(candidate.text,{reference:true});
-                const exactRemainder=words.join(' ')===candidate.words.slice(candidate.skip).join(' ');
-                const missingPrefix=candidate.skip>0 && exactRemainder;
+                const expectedRemainder=candidate.words.slice(candidate.skip).join(' ');
+                // Spelling and name corrections can still prove that the
+                // timed cues cover the entire remainder of a sentence.
+                const missingPrefix=candidate.skip>0 && (words.join(' ')===expectedRemainder ||
+                    (projection.trusted && !projection.reviewDifferences?.length &&
+                        projection.edits.every(edit=>['case','name','spelling'].includes(edit.kind)) &&
+                        keys(projection.text).join(' ')===expectedRemainder));
                 if(projection.aligned && mapped.length===1 &&
                     mapped[0].start===referenceWords[candidate.skip].start && mapped[0].end===referenceWords.at(-1).end &&
                     (!candidate.skip || missingPrefix)) {
@@ -8809,8 +8814,10 @@ const applyCompleteSentenceReferencePreference = (projection,cue,accepted,origin
             !(projection.boundaryOmissions || []).some(item=>item.side!=='leading' || words(item.text)!==words(prefix))) {
             const ranges=projection.ranges.map((range,i)=>i?range:{...range,start:range.start-prefix.length,text:prefix+range.text});
             const at=tokenizeSubtitleReferenceWords(projection.raw)[0]?.start || 0;
-            const text=projection.raw.slice(0,at)+prefix+projection.raw.slice(at);
-            projection={...projection,text,ranges,changed:true,referenceText:cue.referenceSentenceText,boundaryOmissions:[],
+            const displayAt=tokenizeSubtitleReferenceWords(projection.text)[0]?.start || 0;
+            const text=projection.text.slice(0,displayAt)+prefix+projection.text.slice(displayAt);
+            const rawWithCompletedPrefix=projection.raw.slice(0,at)+prefix+projection.raw.slice(at);
+            projection={...projection,text,rawWithCompletedPrefix,ranges,changed:true,referenceText:cue.referenceSentenceText,boundaryOmissions:[],
                 autoCompletedPrefix:prefix.trim(),edits:[...projection.edits,{start:at,end:at,text:prefix,from:'',to:prefix.trim(),kind:'omission'}]};
         }
     }
@@ -24533,7 +24540,7 @@ ${userQ}`;
         else setEmbeddedKnowledgePanelHeight(height);
     };
     const effectiveSubtitleFontSize = Math.max(16, subtitleFontSize - 3);
-    const subtitleDisplayText = (referenceSubtitleCorrectionEnabled && (currentSubtitlePresentation?.aligned || currentSubtitlePresentation?.trusted) ? currentSubtitlePresentation.text : subtitles[currentIndex]?.text) || (subtitles.length ? '目前時間沒有對應字幕' : mediaSrc ? '此影音尚未載入字幕' : '請先載入影音與字幕');
+    const subtitleDisplayText = (referenceSubtitleCorrectionEnabled && (currentSubtitlePresentation?.aligned || currentSubtitlePresentation?.trusted) ? currentSubtitlePresentation.text : (currentSubtitlePresentation?.rawWithCompletedPrefix ?? subtitles[currentIndex]?.text)) || (subtitles.length ? '目前時間沒有對應字幕' : mediaSrc ? '此影音尚未載入字幕' : '請先載入影音與字幕');
     // The divider keeps the top reference/media panel and the subtitle panel as
     // one adjustable reading surface.  The subtitle card itself flexes into all
     // remaining vertical space, so no empty strip is left below it.
