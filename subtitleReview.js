@@ -50,6 +50,8 @@ export function getReferenceDecisionChoices(items,cue,projection) {
     for(const suggestion of [...(projection?.boundaryOmissions || []),...(projection?.reviewDifferences || [])]) {
         let choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
         const {edit}=suggestion;
+        if(!choice && edit.legacyChangeKeys)
+            choice=edit.legacyChangeKeys.map(key=>decisions.get(key)).find(Boolean);
         if(!choice && Number.isInteger(edit.legacyInsertAt))
             choice=decisions.get(JSON.stringify([suggestion.side,edit.legacyInsertAt,edit.legacyInsertAt,edit.to+' ']));
         if(choice==='text')accepted.add(suggestion.signature);

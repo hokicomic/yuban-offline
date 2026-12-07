@@ -201,10 +201,44 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(tokens.map(token=>token.text ?? token.parts.map(part=>part.text).join('')).join(''),reference);
             const corrected=tokens.find(token=>token.correctedText===ordinal);
             assert.equal(corrected?.originalText,'16');
-            const suggestion=projection.reviewDifferences.find(item=>item.edit.to===ordinal.slice(2));
+            const suggestion=projection.reviewDifferences.find(item=>item.edit.to===(language==='en' ? ordinal : ordinal.slice(2)));
+            if(language==='en')assert.equal(suggestion.edit.from,'16');
             const oldAt=raw.indexOf(language==='en'?'the date':'puis');
             const saved=[{cue:'cue',change:JSON.stringify(['difference',oldAt,oldAt,ordinal.slice(2)+' ']),choice:'original'}];
             assert.ok(getReferenceDecisionChoices(saved,'cue',projection).originals.has(suggestion.signature));
+        }
+    });
+    test('a date ordinal at the end of the sentence is one correction and does not prevent grouping: ' + file, () => {
+        const first='The former general also vowed to rein in Israeli settlers, who set fire to churches';
+        const end='in the West Bank on the night of November 30.';
+        const ref=first+' '+end.replace('30.','30th.');
+        const next={text:'After months of delays, a new plan was announced.',start:274.28,end:279.16};
+        const cues=[{text:first,start:265.76,end:270.96},{text:end,start:270.96,end:273.64},next];
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref+' '+next.text);
+        const engine=api.createSubtitleReferenceResolver(index),grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+        assert.equal(grouped.length,2);
+        assert.deepEqual([grouped[0].start,grouped[0].end],[265.76,273.64]);
+        assert.equal(grouped[1],next);
+        for(const [timeline,i] of [[[...cues],1],[grouped,0]]){
+            const aligned=engine.resolveInTimeline(timeline,i);
+            assert.match(aligned.ranges.at(-1).text,/30th$/);
+            assert.equal(aligned.reviewDifferences.length,1);
+            const [change]=aligned.reviewDifferences;
+            assert.deepEqual([change.edit.from,change.edit.to],['30','30th']);
+            const displayed=api.applySubtitleReferencePreference(aligned);
+            assert.match(displayed.text,/30th\.$/u);
+            const blank=api.buildSubtitlePracticeDualTokens(displayed.text,'en',[],displayed).find(t=>t.corrected);
+            assert.equal(JSON.stringify(blank.parts[0].accepted),JSON.stringify(['30th','30']));
+            assert.match(api.applySubtitleReferencePreference(aligned,null,new Set([change.signature])).text,/30\.$/u);
+        }
+        for(const [from,to] of [['Nov. 1','Nov. 1st'],['2 April','2nd April'],['June 3','June 3rd'],['May 11','May 11th']]){
+            const sample='The annual meeting is scheduled for '+to+'.';
+            assert.equal(resolver(sample).resolve({text:sample.replace(to,from)}).reviewDifferences[0].edit.to,to.match(/\d+(?:st|nd|rd|th)/u)[0]);
+        }
+        for(const raw of ['The annual meeting is scheduled for November 29.','The annual meeting is scheduled for November 30st.']){
+            const match=api.applySubtitleReferencePreference(resolver('The annual meeting is scheduled for November 30th.').resolve({text:raw}));
+            assert.notEqual(match.trusted,true);
+            assert.equal(match.text,raw);
         }
     });
     test('full-reference sentence practice joins adjacent timed cues and retains raw captions: ' + file, () => {

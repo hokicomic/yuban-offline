@@ -721,6 +721,8 @@ function getReferenceDecisionChoices(items,cue,projection) {
     for(const suggestion of [...(projection?.boundaryOmissions || []),...(projection?.reviewDifferences || [])]) {
         let choice=decisions.get(getReferenceDecisionChangeKey(suggestion));
         const {edit}=suggestion;
+        if(!choice && edit.legacyChangeKeys)
+            choice=edit.legacyChangeKeys.map(key=>decisions.get(key)).find(Boolean);
         if(!choice && Number.isInteger(edit.legacyInsertAt))
             choice=decisions.get(JSON.stringify([suggestion.side,edit.legacyInsertAt,edit.legacyInsertAt,edit.to+' ']));
         if(choice==='text')accepted.add(suggestion.signature);
@@ -961,7 +963,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.376 · quantity-component-alignment";
+const APP_VERSION = "v5.377 · complete-ordinal-date-alignment";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7643,10 +7645,25 @@ const readSubtitleReferenceNumber = (words, start, text) => {
     if (key(index - 1) === 'and') index--;
     return { end: index, value: String(sign * total), scaled };
 };
+const SUBTITLE_CALENDAR_MONTH = /^(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)$/u;
+const getSubtitleCalendarDay = (words,i,text) => {
+    const word=words[i], previous=words[i-1], next=words[i+1], ordinal=/^(\d+)(st|nd|rd|th)$/u.exec(word.key);
+    if(!ordinal && !/^\d{1,2}$/u.test(word.key))return null;
+    const value=Number(ordinal ? ordinal[1] : word.key);
+    const expected=value%100>=11 && value%100<=13 ? 'th' : ({1:'st',2:'nd',3:'rd'})[value%10] || 'th';
+    const afterMonth=previous && SUBTITLE_CALENDAR_MONTH.test(previous.text) && /^\.?\s+$/u.test(text.slice(previous.end,word.start));
+    const beforeMonth=next && SUBTITLE_CALENDAR_MONTH.test(next.text) && /^\s+$/u.test(text.slice(word.end,next.start));
+    if(value>=1 && value<=31 && (!ordinal || ordinal[2]===expected) &&
+        (afterMonth || beforeMonth) && !/[\p{L}\p{N}'’%]/u.test(text[word.end] || ''))
+        return {...word,key:`#date-day:${value}`,numeric:true,calendarDay:true};
+    return ordinal ? {...word,key:`#ordinal:${word.key}`,numeric:true} : null;
+};
 const normalizeSubtitleReferenceNumbers = (words, text) => {
     const result = [];
     for (let i = 0; i < words.length;) {
         const word = words[i];
+        const calendarDay=getSubtitleCalendarDay(words,i,text);
+        if(calendarDay){result.push(calendarDay);i++;continue;}
         // Clock notation is contextual: a bare 4.30 remains a decimal.
         const prefix = text.slice(0, word.start);
         const clockContext = /\b(?:at(?:\s+exactly)?|around|by|until|from|time\s+is)\s*$/iu.test(prefix);
@@ -7708,7 +7725,7 @@ const tokenizeSubtitleReferenceWords = (value, { reference = false } = {}) => {
     const text = String(value || '');
     const masked = text.replace(/\[[^\]]*\]|［[^］]*］|<[^>]*>|\*+|\{\{|\}\}/gu, match => ' '.repeat(match.length))
         .replace(/[\u0091\u0092\u2018\u02bc\uff07`´]/gu, "'");
-    const words = Array.from(masked.matchAll(/[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*|\d+(?:[.,:]\d+)*/gu), match => ({
+    const words = Array.from(masked.matchAll(/[A-Za-zÀ-ÖØ-öø-ÿ]+(?:['’][A-Za-zÀ-ÖØ-öø-ÿ]+)*|\d+(?:st|nd|rd|th)(?![\p{L}\p{N}])|\d+(?:[.,:]\d+)*/giu), match => ({
         text: match[0], key: match[0].normalize('NFKD').replace(/\p{M}/gu, '').toLowerCase().replace(/’/g, "'"),
         start: match.index, end: match.index + match[0].length
     }));
@@ -8027,7 +8044,7 @@ const locateSubtitleReferenceFollowing = (words,tokens,lineTexts,lineStarts,line
         const word=words[i],ref=tokens[j];
         if(consumed.length && ref.sourceLine-consumed.at(-1).sourceLine>4)return null;
         if(word.key===ref.key){
-            if(word.scaleParts && ref.scaleParts)quantityReviews.push(...getSubtitleQuantityComponentReviews(raw,word,lineTexts.get(ref.sourceLine),ref));
+            if(word.numeric && ref.numeric)quantityReviews.push(...getSubtitleNumericFormatReviews(raw,word,lineTexts.get(ref.sourceLine),ref));
             exact++;consumed.push(ref);i++;j++;continue;
         }
         const span=getSubtitleReferenceSpanMatch(words,i,tokens,j,lineTexts,raw);
@@ -8052,7 +8069,16 @@ const locateSubtitleReferenceFollowing = (words,tokens,lineTexts,lineStarts,line
 
 // Retain the coefficient and scale as separate answer ranges. Treating the
 // whole value as spelling would map its words by incidental shared letters.
-const getSubtitleQuantityComponentReviews = (raw, word, reference, ref) => {
+const getSubtitleNumericFormatReviews = (raw, word, reference, ref) => {
+    if(word.calendarDay && ref.calendarDay && word.text.toLowerCase()!==ref.text.toLowerCase()){
+        const from=word.text,to=ref.text,suffix=to.slice(from.length);
+        const following=raw.slice(word.end).match(/^[^\p{L}\p{N}]*/u)[0];
+        const legacyChangeKeys=to.startsWith(from) && /^(?:st|nd|rd|th)$/iu.test(suffix) ? [
+            JSON.stringify(['difference',word.end,word.end,suffix]),
+            JSON.stringify(['difference',word.end+following.length,word.end+following.length,suffix+' '])
+        ] : undefined;
+        return [{side:'difference',text:`${from} → ${to}`,edit:{start:word.start,end:word.end,text:to,from,to,kind:'date_format',legacyChangeKeys}}];
+    }
     const a=word.scaleParts,b=ref.scaleParts;
     if(!a || !b?.compact || a.compact || a.scale!==b.scale || a.coefficient!==b.coefficient)return [];
     return [
@@ -8199,7 +8225,7 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
             if(automatic)edits.push(edit);
             else reviewDifferences.push({side:'difference',text:op.kind==='missing'?`缺少 ${ref.text}`:op.kind==='extra'?`多出 ${word.text}`:`${edit.from} → ${edit.to}`,
                 signature:JSON.stringify(['context',ranges,edit]),edit,
-                ...((word?.scaleParts?.compact || ref?.scaleParts?.compact) && {requiresConfirmation:true})});
+                ...((word?.scaleParts?.compact || ref?.scaleParts?.compact || word?.calendarDay || ref?.calendarDay) && {requiresConfirmation:true})});
         }
         let text=raw;for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
         candidates.push({start,text,edits,ranges,cost:best,coverage,changed:edits.length>0,aligned:true,trusted:reviewDifferences.length===0,
@@ -9238,8 +9264,8 @@ const createSubtitleReferenceResolver = searchIndex => {
                     if (word.key === ref.key) {
                         const edit=buildSubtitleReferenceCaseEdit(raw,word,ref);
                         if(edit)caseEdits.push(edit);
-                        if(word.scaleParts && ref.scaleParts)
-                            phraseReviews.push(...getSubtitleQuantityComponentReviews(raw,word,lineTexts.get(ref.sourceLine),ref));
+                        if(word.numeric && ref.numeric)
+                            phraseReviews.push(...getSubtitleNumericFormatReviews(raw,word,lineTexts.get(ref.sourceLine),ref));
                         exact++; consumed.push(ref); i++; j++; continue;
                     }
                     if (phraseReviews.length<2 && i+4<words.length && [1,2,3,4].every(offset=>words[i+offset].key===tokens[j+offset]?.key)) {
@@ -9350,7 +9376,7 @@ const createSubtitleReferenceResolver = searchIndex => {
                 }
                 if (sequential && sourceLine >= 0 && (ranges[0].sourceLine < sourceLine - 1 || ranges[0].sourceLine > sourceLine + 48)) continue;
                 ranges.forEach(range => { range.text = lineTexts.get(range.sourceLine).slice(range.start, range.end); });
-                candidates.push({ start, text, edits:autoEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.filter(item=>item.edit.kind!=='quantity_component').length, changed:autoEdits.length>0, trusted:!pendingReviews.length,
+                candidates.push({ start, text, edits:autoEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.filter(item=>!['quantity_component','date_format'].includes(item.edit.kind)).length, changed:autoEdits.length>0, trusted:!pendingReviews.length,
                     reviewDifferences:pendingReviews.map(item=>({...item,signature:JSON.stringify(['whole_phrase',ranges,item.edit])})),...(pendingReviews.length?{alignmentMethod:shortReview?'short_sentence_review':'phrase_alignment'}:{}) });
             }
             if (!candidates.length) {
@@ -9754,7 +9780,7 @@ const buildSubtitleReferenceDisplayEdits = (raw, reference) => {
 const applySubtitleReferenceOriginalText = projection => {
     if (!projection?.aligned || !projection.trusted || !projection.referenceText ||
         projection.reviewDifferences?.length || projection.boundaryOmissions?.length ||
-        projection.edits.some(edit=>edit.kind==='quantity_component')) return projection;
+        projection.edits.some(edit=>['quantity_component','date_format'].includes(edit.kind))) return projection;
     if(['reading_context','unicode_quantity_context'].includes(projection.alignmentMethod)){const text=projection.referenceText;return {...projection,text,changed:text!==projection.raw,edits:buildSubtitleReferenceDisplayEdits(projection.raw,text),referenceTextApplied:true,referenceNames:[]};}
     if(projection.alignmentMethod==='unicode_exact')return {...projection,referenceTextApplied:true,referenceNames:[]};
     let reference=projection.referenceText;
