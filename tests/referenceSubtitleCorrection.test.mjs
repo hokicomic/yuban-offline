@@ -939,6 +939,34 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(resolver(b).resolve({text:a}).trusted,true,a);
         }
     });
+    test('compact English quantities pair coefficient and scale separately: ' + file, () => {
+        for(const [spoken,digits,scale,abbreviation] of [
+            ['Eight','8','million','m'],['Twelve','12','million','mn'],['twenty-five','25','billion','bn'],
+            ['Three','3','thousand','k'],['Four','4','trillion','tn']
+        ]){
+            const raw=spoken+' '+scale+' people have fled the country since 2014.';
+            const ref=digits+abbreviation+' people have fled the country since 2014.';
+            const engine=resolver(ref),result=engine.resolve({text:raw});
+            const displayed=api.applySubtitleReferencePreference(result);
+            assert.equal(displayed.text,digits+' '+abbreviation+raw.slice(spoken.length+scale.length+1));
+            assert.equal(JSON.stringify(result.reviewDifferences.map(x=>[x.edit.from,x.edit.to])),JSON.stringify([[spoken,digits],[scale,abbreviation]]));
+            const parts=api.buildSubtitlePracticeDualTokens(displayed.text,'en',[],displayed).filter(x=>x.corrected).map(x=>x.parts[0].accepted);
+            assert.equal(JSON.stringify(parts),JSON.stringify([[digits,spoken],[abbreviation,scale]]));
+            const accepted=api.applySubtitleReferencePreference(result,new Set(result.reviewDifferences.map(x=>x.signature)));
+            assert.equal(accepted.text,displayed.text);
+            assert.equal(api.getSubtitleCorrectionDeletionMarkers(displayed).length,0);
+            const keepScale=api.applySubtitleReferencePreference(result,null,new Set([result.reviewDifferences[1].signature]));
+            assert.match(keepScale.text,new RegExp('^'+digits+' '+scale));
+            const mismatch=api.applySubtitleReferencePreference(resolver(ref.replace(digits+abbreviation,'9'+abbreviation)).resolve({text:raw}));
+            assert.notEqual(mismatch.trusted,true);
+            assert.equal(mismatch.text,raw);
+        }
+        const example='The teams confirmed an estimate of 8.5';
+        const end=' people in the report.';
+        assert.equal(resolver(example+'m'+end).resolve({text:example+' million'+end}).reviewDifferences[0].edit.from,'million');
+        const metres=resolver('The reported distance was 8 m between the two markers.');
+        assert.notEqual(metres.resolve({text:'The reported distance was eight million between the two markers.'}).trusted,true);
+    });
     test('common secondary anchors do not discard a rare numeric anchor: ' + file, () => {
         const ref=Array.from({length:40},(_,i)=>`The signatories from district ${i} agreed to join the bloc tomorrow.`).join('\n');
         const raw='The sinatures from district 0 agreed to join the block tomorrow.';
