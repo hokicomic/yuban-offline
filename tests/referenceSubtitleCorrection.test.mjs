@@ -366,6 +366,37 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.notEqual(byText(sentence.replace('I received','I received 19')).resolve({text:combined.replace('I received','I received 18')}).alignmentMethod,'complete_context');
         assert.notEqual(byText(sentence).resolve({text:combined.replace('in thought all covered with scrolls','in totally unrelated music and paper instead')}).alignmentMethod,'complete_context');
     });
+    test('compound spaces and Latin accents cannot hide a complete reference candidate: '+file,()=>{
+        const first='Copy editing involves changing punctuation and reviewing every word';
+        const last='including a note about the cafe where we first read the draft.';
+        const source='Copyediting involves changing punctuation and reviewing every word—including a note about the café where we first read the draft.';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+source);
+        const cues=[{text:first,start:2,end:8},{text:last,start:8,end:13}];
+        const grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+        assert.equal(grouped.length,1);
+        assert.deepEqual([grouped[0].start,grouped[0].end],[2,13]);
+        assert.equal(grouped[0].referenceSentenceText,source);
+        assert.deepEqual(Array.from(grouped[0].sourceCues),cues);
+        const incomplete=api.groupSubtitlesByReferenceSentences([cues[0],{...cues[1],text:last.replace('we first read the draft','we stopped')}],index);
+        assert.equal(incomplete.length,2,'shared opening letters alone cannot verify the ending');
+    });
+    test('an ebook footnote at the end of the preceding line cannot block sentence grouping: '+file,()=>{
+        const preceding='The guide concluded the opening remarks.*4';
+        const first='I wandered into my job nearly three decades ago.';
+        const last='A lot of people wandered into careers in those days.';
+        const sentence='I wandered into my job nearly three decades ago—a lot of people wandered into careers in those days.';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+preceding+'\n'+sentence);
+        const cues=[{text:first,start:5,end:10},{text:last,start:10,end:14}];
+        const grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+        assert.equal(grouped.length,1);
+        assert.deepEqual([grouped[0].start,grouped[0].end],[5,14]);
+        assert.deepEqual(Array.from(grouped[0].sourceCues),cues);
+        assert.equal(grouped[0].referenceSentenceText,sentence);
+        assert.equal(index.entries[0].raw,preceding);
+        const alignment=api.createSubtitleReferenceResolver(index).resolve(grouped[0]);
+        assert.equal(alignment.ranges[0].sourceLine,2);
+        assert.equal(alignment.ranges[0].start,0);
+    });
     test('a short complete cue can align across a compound spelling with exact remaining words: ' + file, () => {
         const ref='Copyediting is a knack.';
         const engine=resolver(ref);

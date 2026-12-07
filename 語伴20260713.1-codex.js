@@ -963,7 +963,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.380 · verify-whole-reference-span";
+const APP_VERSION = "v5.381 · compound-sentence-anchors";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8456,7 +8456,9 @@ const getSubtitleGroupingSentences = entries => {
         if(sourceLine!==lastLine+1)flush();
         lastLine=sourceLine;
         if(isTitleLike(raw.trim())){flush();continue;}
-        paragraph.push(raw);
+        // Keep end-of-line ebook footnotes out of the next sentence's
+        // opening words. The original entries and highlight offsets are unchanged.
+        paragraph.push(raw.replace(/(\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*)\*\d{1,4}(?=[\t ]*$)/u,'$1'));
     }
     flush();
     return sentences;
@@ -8479,13 +8481,20 @@ const groupWordStrategySubtitles = (cues,sentences) => {
         const head=words.slice(0,4);
         if(head.length<4)return [];
         const keys=[head.join(' ')];
+        // Word boundaries can differ in otherwise identical cue openings.
+        // The compact key only finds candidates. The shared resolver still
+        // verifies the complete wording and the precise source boundaries.
+        const compact=words.slice(0,8).join('');
+        if(compact.length>=18)keys.push('compact:'+compact.slice(0,18));
         if(allowOneDifference){
             for(let i=0;i<head.length;i++)keys.push(head.map((word,j)=>i===j?'':word).join(' '));
         }
         return keys;
     };
     for(const text of new Set(sentences)) {
-        if(requiresUnicodeSubtitleComparison(text))continue;
+        // The word tokenizer can compare Latin accents in the reference.
+        // Other scripts continue through the Unicode sentence matcher.
+        if(/[\p{L}\p{M}]/u.test(text.replace(/[A-Za-zÀ-ÖØ-öø-ÿ]/gu,'')))continue;
         const words=keys(text);
         if(words.length<5 || words.length>120)continue;
         for(let skip=0;skip<=Math.min(3,words.length-12);skip++) {
@@ -8494,7 +8503,7 @@ const groupWordStrategySubtitles = (cues,sentences) => {
             const candidate={text,words,skip};
             // Leave independent evidence at both ends for an imperfect opening.
             // A candidate still needs the complete spoken span to map below.
-            for(const head of headKeys(words.slice(skip,skip+4),skip===0 && words.length>=10)){
+            for(const head of headKeys(words.slice(skip,skip+8),skip===0 && words.length>=10)){
                 const entries=heads.get(head) || [];
                 entries.push(candidate);heads.set(head,entries);
             }
