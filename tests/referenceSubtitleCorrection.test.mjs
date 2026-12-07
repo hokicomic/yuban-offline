@@ -335,6 +335,37 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const gap=cues.map((cue,i)=>i===2?{...cue,start:18}:cue);
         assert.ok(!api.groupSubtitlesByReferenceSentences([preceding,...gap,next],index).some(cue=>cue.start===10 && cue.end===22));
     });
+    test('verified whole-sentence edges rescue several interior ASR differences without fabricating text or time: '+file,()=>{
+        const head='And I must tell you that when I received the';
+        const first=head+' marked-up report, in thought all';
+        const second='covered with scrolls and symbols, I was quite alarmed.';
+        const sentence=head+' marked-up report and saw it all covered with scrawls and symbols, I was quite alarmed.';
+        const paragraph='A brief introduction was read first. “'+sentence+' I then set it aside.”';
+        const cues=[{text:first,start:270.87,end:276.6},{text:second,start:276.6,end:280.98}];
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+paragraph);
+        const resolver=api.createSubtitleReferenceResolver(index);
+        const grouped=api.groupSubtitlesByReferenceSentences(cues,index);
+        assert.equal(grouped.length,1);
+        for(const [list,i] of [[grouped,0],[api.generateSmartSubtitles(cues,0,3,3,'en-US','covered'),0]]){
+            const cue=list[i],result=resolver.resolveInTimeline(list,i);
+            assert.equal(result.alignmentMethod,'complete_context');
+            assert.equal(result.ranges[0].text,sentence.slice(0,-1));
+            assert.deepEqual([cue.start,cue.end],[270.87,280.98]);
+            assert.equal(api.applySubtitleReferencePreference(result).text,first+' '+second);
+            assert.equal(result.reviewDifferences.length,2);
+            assert.ok(result.reviewDifferences.every(item=>item.requiresConfirmation));
+            const edits=result.reviewDifferences.map(item=>item.edit);
+            assert.ok(edits[0].end<=edits[1].start);
+            const accepted=api.applySubtitleReferencePreference(result,new Set(result.reviewDifferences.map(item=>item.signature)));
+            assert.match(accepted.text,/report and saw it all covered with scrawls/u);
+        }
+        assert.notEqual(resolver.resolve(cues[0]).alignmentMethod,'complete_context');
+        const byText=ref=>api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref));
+        const combined=cues.map(c=>c.text).join(' ');
+        assert.notEqual(byText(sentence+'\n'+sentence).resolve({text:combined}).alignmentMethod,'complete_context');
+        assert.notEqual(byText(sentence.replace('I received','I received 19')).resolve({text:combined.replace('I received','I received 18')}).alignmentMethod,'complete_context');
+        assert.notEqual(byText(sentence).resolve({text:combined.replace('in thought all covered with scrolls','in totally unrelated music and paper instead')}).alignmentMethod,'complete_context');
+    });
     test('a short complete cue can align across a compound spelling with exact remaining words: ' + file, () => {
         const ref='Copyediting is a knack.';
         const engine=resolver(ref);

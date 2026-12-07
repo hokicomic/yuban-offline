@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.379 · shared-reference-sentence-boundaries";
+const APP_VERSION = "v5.380 · verify-whole-reference-span";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7195,8 +7195,8 @@ const buildSubtitleReferenceOmission = (raw, previous, next, referencePrevious, 
         ...(text === missing.text ? {legacyInsertAt:next.start} : {})};
 };
 
-const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {sourceLine=-1,sequential=false}={}) => {
-    const n=words.length, maxCost=3, band=3;
+const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {sourceLine=-1,sequential=false,completeEnd=null}={}) => {
+    const n=words.length, complete=completeEnd!==null, maxCost=complete?5:3, band=maxCost;
     if (n<6 || (n<8 && sourceLine<0)) return null;
     const plausible=[];
     for (const start of starts) {
@@ -7209,7 +7209,7 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
     if (!plausible.length || plausible.length>24) return null;
     const candidates=[];
     for (const start of plausible) {
-        const m=Math.min(n+band,tokens.length-start), width=m+1;
+        const m=complete ? completeEnd-start : Math.min(n+band,tokens.length-start), width=m+1;
         const costs=new Uint8Array((n+1)*width);costs.fill(255);
         const paths=new Uint8Array(costs.length);costs[0]=0;
         const relax=(i,j,value,path)=>{const at=i*width+j;if(value<costs[at]){costs[at]=value;paths[at]=path;}};
@@ -7228,7 +7228,7 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
             if(i>0 && i<n-1) relax(i+1,j,value+1,3);
         }
         let end=-1,best=255;
-        for(let j=Math.max(1,n-band);j<=m;j++) if(costs[n*width+j]<best){best=costs[n*width+j];end=j;}
+        for(let j=complete?m:Math.max(1,n-band);j<=m;j++) if(costs[n*width+j]<best){best=costs[n*width+j];end=j;}
         if(best>maxCost || end<0)continue;
         const operations=[];let i=n,j=end;
         while(i||j){const path=paths[i*width+j];if(path===1){operations.push({kind:words[i-1].key===tokens[start+j-1].key?'equal':'replace',i:i-1,j:start+j-1});i--;j--;}
@@ -7249,13 +7249,36 @@ const locateSubtitleReferenceContext = (words, tokens, lineTexts, starts, raw, {
         const content=new Set(operations.filter(op=>op.kind==='equal' && !words[op.i].numeric && words[op.i].key.length>=3 && !KNOWLEDGE_ALIGNMENT_STOP_WORDS.has(words[op.i].key)).map(op=>words[op.i].key)).size;
         const differences=operations.filter(op=>op.kind!=='equal' && op.kind!=='artifact');
         const localName=n<8 && sourceLine>=0 && Math.abs(tokens[start].sourceLine-sourceLine)<=4 && differences.length===1 && differences[0].kind==='replace' && isSubtitleReferenceNameWord(tokens[differences[0].j]) && words[differences[0].i].text[0]===words[differences[0].i].text[0].toUpperCase() && exact>=n-1 && content>=2;
-        if(!localName && (exact<6 || coverage<0.78 || content<3))continue;
+        if(!localName && (exact<6 || coverage<(complete?0.82:0.78) || content<(complete?5:3)))continue;
         const consumed=tokens.slice(start,start+end), ranges=[];
         if(consumed.some((word,index)=>index>0 && word.sourceLine-consumed[index-1].sourceLine>4))continue;
         for(const word of consumed){const last=ranges[ranges.length-1];if(last?.sourceLine===word.sourceLine)last.end=word.end;else ranges.push({sourceLine:word.sourceLine,start:word.start,end:word.end});}
         if(sequential && sourceLine>=0 && (ranges[0].sourceLine<sourceLine-1 || ranges[0].sourceLine>sourceLine+48))continue;
         ranges.forEach(range=>{range.text=lineTexts.get(range.sourceLine).slice(range.start,range.end);});
         const edits=[],reviewDifferences=[];
+        if(complete){
+            if(operations.slice(0,5).some((op,i)=>op.kind!=='equal' || op.i!==i || op.j!==start+i) ||
+                operations.slice(-5).some((op,i)=>op.kind!=='equal' || op.i!==n-5+i || op.j!==completeEnd-5+i))continue;
+            // Merge adjacent uncertain operations between verified words to
+            // avoid overlapping deletions and to offer one intelligible choice.
+            const range=ranges[0],source=lineTexts.get(range.sourceLine);
+            for(let pos=1;pos<operations.length-1;pos++){
+                if(operations[pos].kind==='equal')continue;
+                const left=operations[pos-1];
+                while(pos<operations.length && operations[pos].kind!=='equal')pos++;
+                const right=operations[pos];
+                if(!right)break;
+                const start=words[left.i].end,end=words[right.i].start;
+                const from=raw.slice(start,end),to=source.slice(tokens[left.j].end,tokens[right.j].start);
+                if(from===to)continue;
+                if(/(?:\b[A-Z]\.\s*){2,}/u.test(from) || /(?:\b[A-Z]\.\s*){2,}/u.test(to))return null;
+                const edit={start,end,text:to,from:from.trim(),to:to.trim(),kind:'spelling'};
+                reviewDifferences.push({side:'difference',text:(edit.from || '缺字')+' → '+(edit.to || '刪除'),
+                    signature:JSON.stringify(['complete-context',range,edit]),edit,requiresConfirmation:true});
+            }
+            return {text:raw,changed:false,edits,ranges,cost:best,coverage,aligned:true,
+                trusted:!reviewDifferences.length,reviewDifferences,boundaryOmissions:[],alignmentMethod:'complete_context'};
+        }
         for(let pos=0;pos<operations.length;pos++){
             const op=operations[pos];
             if(op.kind==='equal'){
@@ -8163,6 +8186,36 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
     };
 };
 
+// A difficult interior can still identify a whole sentence. This fallback
+// requires a unique source sentence, independent exact edges and equal
+// numeric tokens. It does not relax matching for arbitrary fragments.
+const locateCompleteSubtitleReferenceContext = (words,tokens,lineTexts,starts,raw,options) => {
+    const count=words.length,edge=5;
+    if(count<18 || count>120)return null;
+    const key=(from,at,size)=>from.slice(at,at+size).map(word=>word.key).join(' ');
+    const first=key(words,0,edge),last=key(words,count-edge,edge);
+    const numbers=words.filter(word=>word.numeric).map(word=>word.key).join(' ');
+    const sentences=new Map(),spans=[];
+    for(const start of starts){
+        if(!tokens[start] || key(tokens,start,edge)!==first)continue;
+        const {sourceLine,start:sourceStart}=tokens[start],line=lineTexts.get(sourceLine);
+        if(!sentences.has(sourceLine))sentences.set(sourceLine,getUnicodeReferenceSentences(line));
+        const sentence=sentences.get(sourceLine).find(({index,text})=>
+            index<=sourceStart && index+text.length>sourceStart && !/[\p{L}\p{M}\p{N}]/u.test(line.slice(index,sourceStart)));
+        if(!sentence || !/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(sentence.text))continue;
+        const limit=sentence.index+sentence.text.length;
+        let end=start;
+        while(end<start+count+6 && tokens[end]?.sourceLine===sourceLine && tokens[end].start<limit)end++;
+        if(Math.abs(end-start-count)>5 || key(tokens,end-edge,edge)!==last ||
+            /[\p{L}\p{M}\p{N}]/u.test(line.slice(tokens[end-1].end,limit)))continue;
+        if(tokens.slice(start,end).filter(word=>word.numeric).map(word=>word.key).join(' ')!==numbers)continue;
+        spans.push({start,end});
+    }
+    if(spans.length!==1)return null;
+    const [{start,end}]=spans;
+    return locateSubtitleReferenceContext(words,tokens,lineTexts,[start],raw,{...options,completeEnd:end});
+};
+
 const createSubtitleReferenceResolver = searchIndex => {
     let unicodeResolver=null,readingResolver=null;
     const tokens = [], postings = new Map(), lineTexts = new Map(), lineStarts = new Map(), lineEnds = new Map();
@@ -8474,7 +8527,9 @@ const createSubtitleReferenceResolver = searchIndex => {
                     reviewDifferences:pendingReviews.map(item=>({...item,signature:JSON.stringify(['whole_phrase',ranges,item.edit])})),...(pendingReviews.length?{alignmentMethod:shortReview?'short_sentence_review':'phrase_alignment'}:{}) });
             }
             if (!candidates.length) {
-                const contextual=locateSubtitleReferenceContext(words,tokens,lineTexts,starts,raw,{sourceLine,sequential});
+                const context={sourceLine,sequential};
+                const contextual=locateSubtitleReferenceContext(words,tokens,lineTexts,starts,raw,context) ||
+                    locateCompleteSubtitleReferenceContext(words,tokens,lineTexts,starts,raw,context);
                 if (contextual) candidates.push(contextual);
             }
             if(beforeBoundary<0)return candidates;
