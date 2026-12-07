@@ -14,7 +14,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const marker = source.split('\n').find(line => line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
     const sentenceHelpers = source.slice(source.indexOf('const isAbbreviation ='), source.indexOf('const extractJsonObjectFromText ='));
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
-    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
+    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getUnicodeReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
     test('seeking directly to a repeated cue uses a wider two-sided context: '+file,()=>{
         for(const [question,lead,anchor,repeat,stop] of [
@@ -295,6 +295,51 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.equal(grouped.length,2);assert.equal(grouped[0].end,8);assert.equal(grouped[1],cues[2]);
         const repeat=api.groupSubtitlesByReferenceSentences(cues,api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref+' '+ref));
         assert.equal(repeat.length,2,'identical source sentences do not create different audio groups');
+    });
+    test('all grouping strategies recognize standalone and inline brackets consistently: ' + file, () => {
+        for (const [text,expected] of [
+            ['(The first message. Then a second.) The clerk (did you know? Ask her.) returned at noon. She waited.',
+                ['(The first message.','Then a second.)','The clerk (did you know? Ask her.) returned at noon.','She waited.']],
+            ['（最初の話です。次の話です。）彼は（本当に？）戻りました。もう帰ります。',
+                ['（最初の話です。','次の話です。）','彼は（本当に？）戻りました。','もう帰ります。']],
+            ['(أهذا السطر الأول؟ نعم.) عادت الموظفة (هل سمعت؟) عند الظهر. ثم انتظرت.',
+                ['(أهذا السطر الأول؟','نعم.)','عادت الموظفة (هل سمعت؟) عند الظهر.','ثم انتظرت.']]
+        ]) {
+            const segments=api.getUnicodeReferenceSentences(text);
+            assert.deepEqual(Array.from(segments,part=>part.text.trim()),expected);
+            for(const part of segments)assert.equal(text.slice(part.index,part.index+part.text.length),part.text);
+        }
+    });
+    test('the complete original span can override subtitle full stops after an aside despite a changed ending word: ' + file, () => {
+        const text=[
+            'And the team reminded us that spell check tools are',
+            'helpful companions.',
+            'I still use them every morning, but they sometimes flag',
+            'the words you meant to use.'
+        ];
+        const cues=text.map((text,i)=>({text,start:10+i*3,end:13+i*3}));
+        const preceding={text:'The introduction is finished.',start:7,end:10};
+        const next={text:'We should save that example for next time.',start:22,end:25};
+        const sentence='And the team reminded us that spellcheck tools are helpful companions—I still use them every morning—but they sometimes flag the word you meant to use.';
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n(The introduction is finished.) '+sentence+' '+next.text);
+        const original=[preceding,...cues,next];
+        const group=api.groupSubtitlesByReferenceSentences(original,index,api.generateSmartSubtitles(original,0,3,3,'en-US'));
+        assert.equal(group.length,3);
+        assert.equal(group[0],preceding);
+        assert.equal(group[1].referenceSentenceText,sentence);
+        assert.deepEqual([group[1].start,group[1].end],[10,22]);
+        assert.deepEqual(Array.from(group[1].sourceCues),cues);
+        assert.equal(group[2],next);
+        const projection=api.createSubtitleReferenceResolver(index).resolveInTimeline(group,1);
+        assert.equal(projection.referenceText,sentence);
+        const gap=cues.map((cue,i)=>i===2?{...cue,start:18}:cue);
+        assert.ok(!api.groupSubtitlesByReferenceSentences([preceding,...gap,next],index).some(cue=>cue.start===10 && cue.end===22));
+    });
+    test('a short complete cue can align across a compound spelling with exact remaining words: ' + file, () => {
+        const ref='Copyediting is a knack.';
+        const engine=resolver(ref);
+        assert.equal(engine.resolve({text:'Copy editing is a knack.'}).referenceText,ref);
+        assert.notEqual(engine.resolve({text:'Copy editing is a failure.'}).trusted,true);
     });
     test('a missing sentence prefix does not prevent merging through the original sentence ending: ' + file, () => {
         const first='Sleeves on, Vera nods at her reflection and marches to the kitchen, where she gulps down a pint of room-temperature water';

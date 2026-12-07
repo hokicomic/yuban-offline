@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.378 · read-text-with-bookmarks";
+const APP_VERSION = "v5.379 · shared-reference-sentence-boundaries";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7398,8 +7398,9 @@ const getSubtitleReferenceSentenceText = (ranges, lineTexts) => {
 // can replace the existing segmentation; unmatched material stays as it was.
 const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) => {
     if (!cues?.length || !index?.entries?.length) return cues;
-    const grouped = groupWordStrategySubtitles(cues,index);
-    const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,index);
+    const sentences = getSubtitleGroupingSentences(index.entries);
+    const grouped = groupWordStrategySubtitles(cues,sentences);
+    const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,sentences);
     return preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index);
 };
 
@@ -7488,39 +7489,35 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
     return changed ? result : cues;
 };
 
-const groupWordStrategySubtitles = (cues,index) => {
-    if(!cues.some(cue=>!requiresUnicodeSubtitleComparison(cue.text)))return cues;
+const getSubtitleGroupingSentences = entries => {
     const sentences=[];
-    let paragraph='',lastLine=-2;
+    let paragraph=[],lastLine=-2;
     const flush=()=>{
-        let start=0,depth=0;
-        for(let i=0;i<paragraph.length;i++) {
-            const ch=paragraph[i];
-            if(ch==='(')depth++;
-            if(ch===')')depth=Math.max(0,depth-1);
-            if(depth || !/[.!?。！？]/u.test(ch))continue;
-            if(ch==='.' && (isAbbreviation(paragraph.slice(start,i+1)) || /\d/u.test(paragraph[i-1] || '') && /\d/u.test(paragraph[i+1] || '')))continue;
-            let end=i+1;
-            while(/[.!?。！？”’"')\]}]/u.test(paragraph[end] || '') && end<paragraph.length)end++;
-            const text=paragraph.slice(start,end).trim();
-            if(text)sentences.push(text);
-            start=end;i=end-1;
+        for(const {text} of getUnicodeReferenceSentences(compactSubtitleReferenceLines(paragraph.join('\n')))){
+            const sentence=text.trim();
+            if(/\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(sentence))sentences.push(sentence);
         }
-        paragraph='';
+        paragraph=[];
     };
-    for(const entry of index.entries) {
-        if(entry.sourceLine!==lastLine+1)flush();
-        lastLine=entry.sourceLine;
-        if(isTitleLike(entry.raw.trim())){flush();continue;}
-        paragraph+=(paragraph?' ':'')+entry.raw.trim();
+    for(const {sourceLine,raw} of entries){
+        if(sourceLine!==lastLine+1)flush();
+        lastLine=sourceLine;
+        if(isTitleLike(raw.trim())){flush();continue;}
+        paragraph.push(raw);
     }
     flush();
+    return sentences;
+};
+
+const groupWordStrategySubtitles = (cues,sentences) => {
+    if(!cues.some(cue=>!requiresUnicodeSubtitleComparison(cue.text)))return cues;
     const keys=text=>tokenizeSubtitleReferenceWords(text).map(word=>word.key);
     const hasVariantSentenceTail = (words, expected, tail, target) => {
         if(tail.length<4)return false;
         // These edges only nominate a candidate. The resolver must still
         // verify every cue and reach the exact last word in the source.
-        if(tail.slice(0,3).every((word,i)=>word===target[i]))return true;
+        if(tail.slice(0,3).every((word,i)=>word===target[i]) ||
+            tail.slice(-3).every((word,i)=>word===target[i+1]))return true;
         return words.slice(-7).join('').endsWith(target.join('')) ||
             expected.slice(-7).join('').endsWith(tail.join(''));
     };
@@ -7701,31 +7698,49 @@ const getUnicodeReferenceSentences = text => {
     const segmenter = typeof Intl?.Segmenter==='function' ? new Intl.Segmenter(undefined,{granularity:'sentence'}) : null;
     const pieces = segmenter ? Array.from(segmenter.segment(text), part=>({text:part.segment,index:part.index})) :
         Array.from(text.matchAll(/[^\p{Sentence_Terminal}]+(?:\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*)?/gu), match=>({text:match[0],index:match.index}));
-    const sentences=[];
-    for(const piece of pieces){
-        const previous=sentences.at(-1);
-        if(previous && isAbbreviation(previous.text.trim()))previous.text+=piece.text;
-        else sentences.push(piece);
+
+    // Only balanced brackets constrain sentence boundaries. A complete
+    // parenthetical can stand alone; an aside inside a sentence cannot end it.
+    const closing=new Map(), stack=[];
+    const pairs=new Map([['(',')'],['[',']'],['（','）'],['［','］'],['【','】']]);
+    for(let at=0;at<text.length;at++){
+        const char=text[at], last=stack.at(-1);
+        if(pairs.has(char))stack.push({at,end:pairs.get(char)});
+        else if(last?.end===char){closing.set(last.at,at);stack.pop();}
+    }
+    const sentences=[], brackets=[];
+    let cursor=0,start=0;
+    const advance=end=>{
+        while(cursor<end){
+            if(closing.has(cursor))brackets.push({start:cursor,end:closing.get(cursor)});
+            if(brackets.at(-1)?.end===cursor)brackets.pop();
+            cursor++;
+        }
+    };
+    for(let i=0;i<pieces.length;i++){
+        const end=pieces[i+1]?.index ?? text.length;
+        const terminal=/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.exec(text.slice(cursor,end));
+        advance(terminal ? cursor+terminal.index : end);
+        const inline=brackets.some(opening=>opening.start>=start && /[\p{L}\p{N}]/u.test(text.slice(start,opening.start)));
+        advance(end);
+        const sentence=text.slice(start,end);
+        if(i+1<pieces.length && (inline || isAbbreviation(sentence.trim())))continue;
+        sentences.push({text:sentence,index:start});
+        start=end;
     }
     return sentences;
 };
 
 // Join a complete reference sentence using existing cue boundaries. Exact
 // matches take precedence over reviewed wording; neither can invent timing.
-const groupUnicodeSubtitlesByReferenceSentences = (cues,index) => {
+const groupUnicodeSubtitlesByReferenceSentences = (cues,sentences) => {
     const heads=new Map();
-    let paragraph='',lastLine=-2;
-    const flush=()=>{
-        for(const {text} of getUnicodeReferenceSentences(paragraph)) {
-            const reference=text.trim(),key=normalizeSubtitleUnicode(reference).key;
-            if(key.length<8 || key.length>2000 || !/\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(reference))continue;
-            const head=key.slice(0,8),entries=heads.get(head) || [];
-            entries.push({reference,key});heads.set(head,entries);
-        }
-        paragraph='';
-    };
-    for(const entry of index.entries){if(entry.sourceLine!==lastLine+1)flush();paragraph+=(paragraph?'\n':'')+entry.raw;lastLine=entry.sourceLine;}
-    flush();
+    for(const reference of sentences){
+        const key=normalizeSubtitleUnicode(reference).key;
+        if(key.length<8 || key.length>2000)continue;
+        const head=key.slice(0,8),entries=heads.get(head) || [];
+        entries.push({reference,key});heads.set(head,entries);
+    }
     const result=[];let changed=false;
     for(let i=0;i<cues.length;i++) {
         if(cues[i].referenceSentenceGroup){result.push(cues[i]);continue;}
@@ -8328,6 +8343,7 @@ const createSubtitleReferenceResolver = searchIndex => {
             const candidates = [];
             for (const start of starts) {
                 let i = 0, j = start, exact = 0, substitutions = 0, duplicates = 0, omissions = 0, nameCorrections = 0, nameWords = 0, anchoredCorrections = 0;
+                let shortJoinedWord=false;
                 const edits = [], caseEdits = [], consumed = [], phraseReviews=[];
                 while (i < words.length && j < tokens.length) {
                     const word = words[i], ref = tokens[j];
@@ -8366,7 +8382,10 @@ const createSubtitleReferenceResolver = searchIndex => {
                         consumed.push(ref); j++; continue;
                     }
                     const joinedCount = countSubtitleReferenceJoinedWords(words, i, ref, raw);
-                    if (joinedCount && words.length >= 8) { exact += joinedCount; consumed.push(ref); i += joinedCount; j++; continue; }
+                    if (joinedCount && words.length >= 5) {
+                        if(words.length<8)shortJoinedWord=true;
+                        exact+=joinedCount;consumed.push(ref);i+=joinedCount;j++;continue;
+                    }
                     if (i > 0 && !SUBTITLE_REFERENCE_PROTECTED_WORDS.has(word.key) && !SUBTITLE_REFERENCE_KEEP_REPETITIONS.has(word.key) && !/\d/u.test(word.key) && word.key === words[i - 1].key && consumed.length &&
                         word.key === consumed[consumed.length - 1].key && isSubtitleReferenceDuplicateGap(raw, words, i, tokens, j) && duplicates < 2) {
                         edits.push({ start: words[i - 1].end, end: word.end, text: '', from: word.text, to: '', kind: 'duplicate' });
@@ -8421,6 +8440,10 @@ const createSubtitleReferenceResolver = searchIndex => {
                 const sourcePrefix=sourceLineText.slice(0,firstRef.start),sourceSuffix=sourceLineText.slice(lastRef.end);
                 const completeStart=/^[\s“‘"(\[]*$/u.test(sourcePrefix) || /[.!?…][”’"')\]]*\s+[“‘"(\[]*$/u.test(sourcePrefix);
                 const completeEnd=/^[.!?…]/u.test(sourceSuffix) || /^[\s”’"')\]]*$/u.test(sourceSuffix);
+                if(shortJoinedWord && (!completeStart || !completeEnd || exact!==words.length ||
+                    firstRef.sourceLine!==lastRef.sourceLine ||
+                    !words.some(word=>word.key.length>=4 && !word.numeric && !KNOWLEDGE_ALIGNMENT_STOP_WORDS.has(word.key) &&
+                        consumed.some(ref=>ref.key===word.key))))continue;
                 const shortReview=words.length>=4 && words.length<=6 && substitutions===1 && edits.length===1 &&
                     !duplicates && !omissions && !nameCorrections && !anchoredCorrections && !phraseReviews.length &&
                     exact===words.length-1 && firstRef.sourceLine===lastRef.sourceLine && completeStart && completeEnd;
