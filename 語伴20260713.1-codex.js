@@ -963,7 +963,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.383 · subtitle-practice-alternatives";
+const APP_VERSION = "v5.384 · phrase-blank-space";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -12242,6 +12242,8 @@ const createPlaybackShortcutHandler = getState => {
         if(!imeActive && shortcutSurface && ((!beforeInput && event.code==='Period') || (idleTracked && ['。','．'].includes(key))))key='.';
         const space = [' ', 'spacebar'].includes(key) || (!beforeInput && event.code === 'Space');
         if (!space && !['-', '/', '.'].includes(key)) return;
+        // Let both physical and software keyboards insert a phrase separator.
+        if (space && practice && !editor.readOnly && editor.hasAttribute('data-subtitle-phrase-answer')) return;
         if (event.defaultPrevented || imeActive || (event.keyCode===229 && !(idleTracked && ['Period','Space'].includes(event.code))) ||
             event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         const state = getState();
@@ -12438,7 +12440,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     const nextBlank = event => {
         if (event.nativeEvent?.isComposing || event.nativeEvent?.keyCode===229 || composingBlankRef.current || event.key !== 'Enter') return;
         event.preventDefault();
-        // Enter moves through blanks; Space is reserved for listening.
+        // Enter moves through blanks without changing the answer.
         if (!event.currentTarget.value) return;
         flushPracticeReview(reviewDraftRef.current);
         const fields = Array.from(containerRef.current?.querySelectorAll('input') || []);
@@ -12516,6 +12518,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
         const answer = answers[token.index];
         const reviewWord=reviewParts.has(`${token.index}:${part.index}`);
         const dualAnswer=part.accepted?.length>1;
+        const phraseAnswer=getSubtitlePracticePartOptions(part).some(expected=>/\s/u.test(expected));
         const value = answer?.values?.[part.index] || '';
         const confirmedShort = answer?.confirmedValues?.[part.index]!==undefined;
         const correct = !answer?.composing && isSubtitlePracticePartAccepted(part, value,answer?.confirmedValues?.[part.index]);
@@ -12535,7 +12538,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                     data-subtitle-blank={`${token.index}:${part.index}`}
                     data-subtitle-composing={answer?.composing?'true':'false'}
                     data-subtitle-review-word={reviewWord || undefined}
-                    title={dualAnswer?'原字幕或原文皆可作答':reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
+                    title={phraseAnswer?'空白鍵可輸入詞間空格':dualAnswer?'原字幕或原文皆可作答':reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
                     data-subtitle-part-complete={Boolean(answers[token.index]?.revealed) || correct}
                     data-subtitle-longer-answer-pending={pendingLonger || undefined}
                     aria-label={`第 ${token.index + 1} 格${token.parts.filter(item => item.kind === 'letters').length > 1 ? `第 ${part.index + 1} 部分` : ''}：${answers[token.index]?.revealed ? '已揭示' : correct ? '正確' : dualAnswer ? '填空，接受原字幕或原文' : '填空'}`}
@@ -12562,7 +12565,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                     }}
                     onPointerUp={event => touchBlankTap(event, token, part)}
                     onPointerCancel={() => { lastBlankTapRef.current = null; }}
-                    data-subtitle-phrase-answer={part.accepted?.some(expected => expected.includes(' ')) ? JSON.stringify(part.accepted) : undefined}
+                    data-subtitle-phrase-answer={phraseAnswer || undefined}
                     onKeyDown={nextBlank}
                     className="inline-block rounded-none border-0 border-b-2 border-slate-400 bg-transparent text-center font-bold outline-none focus:border-blue-500 focus:bg-blue-50"
                     style={{ width: `${Math.max(2, Array.from(part.text).reduce((width, char) => width + (/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(char) ? 2 : 1), 0) + 0.4)}ch`,

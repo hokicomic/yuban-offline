@@ -135,14 +135,26 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const edit=event(editor,{key:'.',code:'Period'});handler(edit);
         assert.equal(edit.prevented,undefined);assert.equal(toggles,2);
     });
-    test('Space remains a playback shortcut inside a partially typed phrase answer: ' + file, () => {
-        let calls=0;
-        const handler=create(()=>({enabled:true,echoMode:true,toggle:()=>calls++}));
-        const target={dataset:{subtitlePhraseAnswer:JSON.stringify(["He's been",'spin'])},value:"He's",closest:()=>blank};
-        const keydown=event(blank,{type:'keydown',target});handler(keydown);
-        assert.equal(calls,1);assert.equal(keydown.prevented,true);
-        const before=event(blank,{type:'beforeinput',inputType:'insertText',data:' ',target});handler(before);
-        assert.equal(before.prevented,true);assert.equal(calls,1,'beforeinput does not toggle twice');
+    test('Space enters a phrase separator on hardware and software keyboards, then controls playback outside the phrase: ' + file, () => {
+        const calls=[];
+        const handler=create(()=>({enabled:true,echoMode:true,toggle:()=>calls.push('play'),shiftEcho:delta=>calls.push(delta)}));
+        const phrase={hasAttribute:name=>['data-subtitle-blank','data-subtitle-phrase-answer'].includes(name)};
+        const target={dataset:{subtitleComposing:'false'},closest:()=>phrase};
+        const typed=[
+            event(phrase,{type:'keydown',target}),
+            event(phrase,{type:'beforeinput',inputType:'insertText',data:' ',key:undefined,code:'',target}),
+            event(phrase,{type:'keydown',key:'Process',keyCode:229,target}),
+        ];
+        for (const press of typed) {
+            handler(press);
+            assert.equal(press.prevented,undefined);
+            assert.equal(press.stopped,undefined);
+        }
+        assert.deepEqual(calls,[]);
+        handler(event(phrase,{key:'/',code:'Slash',target}));
+        handler(event(blank));
+        handler(event());
+        assert.deepEqual(calls,[1,'play','play']);
     });
     test('idle IME blanks reserve Period and Space, active conversion keeps both keys: '+file,()=>{
         let echoes=0,plays=0;

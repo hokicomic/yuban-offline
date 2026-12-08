@@ -692,6 +692,11 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             const text="He's been",raw='spin',render=setup(),records=[];
             const props={...base(),text,subtitle:{text:raw,start:1,end:3},autoFocusEnabled:false,reviewContext:{},onReviewRecord:(session,record)=>records.push(record),
                 correction:{raw,text,changed:true,edits:[{start:0,end:4,text,from:raw,kind:'spelling'}]}};
+            const initial=fields(render(props))[0];
+            assert.equal(initial.props['data-subtitle-phrase-answer'],true);
+            assert.equal(initial.props.title,'空白鍵可輸入詞間空格');
+            type(initial,"He's ");
+            assert.equal(fields(render(props))[0].props.value,"He's ");
             type(fields(render(props))[0],typed);
             const nodes=render(props),field=fields(nodes)[0];
             assert.equal(field.props['data-subtitle-part-complete'],true,typed);
