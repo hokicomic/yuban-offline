@@ -694,7 +694,8 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
                 correction:{raw,text,changed:true,edits:[{start:0,end:4,text,from:raw,kind:'spelling'}]}};
             const initial=fields(render(props))[0];
             assert.equal(initial.props['data-subtitle-phrase-answer'],true);
-            assert.equal(initial.props.title,'空白鍵可輸入詞間空格');
+            assert.equal(initial.props.title,'Shift＋空白鍵輸入空格；空白鍵播放／暫停');
+            assert.ok(render(props).some(node=>typeof node.props?.children==='string' && node.props.children.includes('多字填空：Shift＋空白鍵')));
             type(initial,"He's ");
             assert.equal(fields(render(props))[0].props.value,"He's ");
             type(fields(render(props))[0],typed);

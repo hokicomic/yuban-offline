@@ -135,26 +135,34 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         const edit=event(editor,{key:'.',code:'Period'});handler(edit);
         assert.equal(edit.prevented,undefined);assert.equal(toggles,2);
     });
-    test('Space enters a phrase separator on hardware and software keyboards, then controls playback outside the phrase: ' + file, () => {
-        const calls=[];
-        const handler=create(()=>({enabled:true,echoMode:true,toggle:()=>calls.push('play'),shiftEcho:delta=>calls.push(delta)}));
+    test('Space controls playback in a phrase while Shift+Space and the software keyboard can insert separators: ' + file, () => {
+        let toggles=0;
+        const handler=create(()=>({enabled:true,toggle:()=>toggles++}));
         const phrase={hasAttribute:name=>['data-subtitle-blank','data-subtitle-phrase-answer'].includes(name)};
-        const target={dataset:{subtitleComposing:'false'},closest:()=>phrase};
-        const typed=[
-            event(phrase,{type:'keydown',target}),
-            event(phrase,{type:'beforeinput',inputType:'insertText',data:' ',key:undefined,code:'',target}),
-            event(phrase,{type:'keydown',key:'Process',keyCode:229,target}),
-        ];
-        for (const press of typed) {
-            handler(press);
-            assert.equal(press.prevented,undefined);
-            assert.equal(press.stopped,undefined);
-        }
-        assert.deepEqual(calls,[]);
-        handler(event(phrase,{key:'/',code:'Slash',target}));
-        handler(event(blank));
-        handler(event());
-        assert.deepEqual(calls,[1,'play','play']);
+        const press=extra=>event(phrase,{type:'keydown',...extra});
+        const input=()=>event(phrase,{type:'beforeinput',inputType:'insertText',data:' ',key:undefined,code:''});
+        const plain=press();
+        handler(plain);
+        assert.equal(plain.prevented,true);
+        assert.equal(toggles,1);
+        const duplicate=input();
+        handler(duplicate);
+        assert.equal(duplicate.prevented,true);
+        assert.equal(toggles,1);
+
+        // The browser does not expose shiftKey on beforeinput.
+        handler(press());
+        const shifted=press({shiftKey:true});
+        handler(shifted);
+        assert.equal(shifted.prevented,undefined);
+        const inserted=input();
+        handler(inserted);
+        assert.equal(inserted.prevented,undefined);
+        handler(event(phrase,{type:'keyup'}));
+        const software=input();
+        handler(software);
+        assert.equal(software.prevented,undefined);
+        assert.equal(toggles,2);
     });
     test('idle IME blanks reserve Period and Space, active conversion keeps both keys: '+file,()=>{
         let echoes=0,plays=0;

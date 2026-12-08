@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.384 · phrase-blank-space";
+const APP_VERSION = "v5.385 · shift-space-for-phrases";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -11312,8 +11312,13 @@ const createPlaybackShortcutHandler = getState => {
         if(!imeActive && shortcutSurface && ((!beforeInput && event.code==='Period') || (idleTracked && ['。','．'].includes(key))))key='.';
         const space = [' ', 'spacebar'].includes(key) || (!beforeInput && event.code === 'Space');
         if (!space && !['-', '/', '.'].includes(key)) return;
-        // Let both physical and software keyboards insert a phrase separator.
-        if (space && practice && !editor.readOnly && editor.hasAttribute('data-subtitle-phrase-answer')) return;
+        const phraseSpace=space && practice && !editor.readOnly && editor.hasAttribute('data-subtitle-phrase-answer');
+        const shortcutKey=space ? ' ' : key;
+        const followsShortcut=handledKey?.key===shortcutKey && handledKey.editor===editor && Date.now()-handledKey.at<300;
+        // Shift+Space and text-only software keyboards can insert a separator
+        // natively. A matching plain keydown already controlled playback.
+        if (phraseSpace && !beforeInput && event.shiftKey) handledKey=null;
+        if (phraseSpace && beforeInput && !followsShortcut) return;
         if (event.defaultPrevented || imeActive || (event.keyCode===229 && !(idleTracked && ['Period','Space'].includes(event.code))) ||
             event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
         const state = getState();
@@ -11327,10 +11332,10 @@ const createPlaybackShortcutHandler = getState => {
         if (event.repeat) return;
         // Software keyboards may emit beforeinput instead of useful keydown
         // events. If both arrive for the same press, execute the action once.
-        if (beforeInput && handledKey?.key === key && Date.now() - handledKey.at < 300) {
+        if (beforeInput && followsShortcut) {
             handledKey = null; return;
         }
-        if (!beforeInput) handledKey = { key, at: Date.now() };
+        if (!beforeInput) handledKey = { key:shortcutKey, editor, at:Date.now() };
         if (key === '.') state.toggleEcho();
         else if (space) state.toggle();
         else if (state.echoMode) state.shiftEcho(key === '-' ? -1 : 1);
@@ -11608,7 +11613,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                     data-subtitle-blank={`${token.index}:${part.index}`}
                     data-subtitle-composing={answer?.composing?'true':'false'}
                     data-subtitle-review-word={reviewWord || undefined}
-                    title={phraseAnswer?'空白鍵可輸入詞間空格':dualAnswer?'原字幕或原文皆可作答':reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
+                    title={phraseAnswer?'Shift＋空白鍵輸入空格；空白鍵播放／暫停':dualAnswer?'原字幕或原文皆可作答':reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
                     data-subtitle-part-complete={Boolean(answers[token.index]?.revealed) || correct}
                     data-subtitle-longer-answer-pending={pendingLonger || undefined}
                     aria-label={`第 ${token.index + 1} 格${token.parts.filter(item => item.kind === 'letters').length > 1 ? `第 ${part.index + 1} 部分` : ''}：${answers[token.index]?.revealed ? '已揭示' : correct ? '正確' : dualAnswer ? '填空，接受原字幕或原文' : '填空'}`}
@@ -11692,6 +11697,9 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
             style={{ fontSize: `${blankMode ? Math.max(16, fontSize) : fontSize}px` }}>
             {blankMode && subtitle ? (
                 <div ref={containerRef}>
+                    {displayTokens.some(token=>token.kind==='word' && token.parts.some(part=>
+                        part.kind==='letters' && getSubtitlePracticePartOptions(part).some(expected=>/\s/u.test(expected)))) &&
+                        <p className="mb-1 text-xs font-normal text-slate-600">多字填空：Shift＋空白鍵輸入空格，空白鍵播放／暫停</p>}
                     {displayTokens.map((token, index) => token.kind === 'deletion' ? renderDeletion(token,index) : token.kind === 'literal' ? <span key={index} data-subtitle-visible-name={token.name || undefined}>{token.text}</span> : (
                         <span key={index} data-subtitle-word-unit={token.index} className="inline-block whitespace-nowrap align-baseline max-w-full"
                             style={{marginInline:'0.12em'}}>
