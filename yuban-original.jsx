@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.382 · whole-reference-or-caption";
+const APP_VERSION = "v5.383 · subtitle-practice-alternatives";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -9169,14 +9169,56 @@ const buildCompleteSubtitleReading = (projection, reference, {originals,accepted
     const text=prefix+middle+suffix;
     return {...projection,text,changed:text!==projection.raw,edits};
 };
-const selectSubtitleDisplay = ({cue,projection,reference,reading,completeMode,correctionEnabled,blankMode}) => {
-    // A reading reference may extend beyond the timed words. Keep those
-    // unplayed words out of dictation by using the existing caption there.
-    if(completeMode && (!reference || (blankMode && !reference.fullyCovered)))
-        return {text:cue?.text,correction:null};
-    const correction=correctionEnabled ? (blankMode ? projection : reading || projection) : null;
+// A review decision controls the saved correction. A verified substitution
+// can still be offered as two answers during the current exercise.
+const buildSubtitlePracticeProjection = (projection, {reference,originals,rawProjection=projection,partial}={}) => {
+    if(!projection?.aligned)return null;
+    const raw=projection.raw;
+    const hasWords=text=>Boolean(text && /[\p{L}\p{M}\p{N}]/u.test(text));
+    const sameNumbers=(from,to)=>{
+        const text=from+to;
+        if(requiresUnicodeSubtitleComparison(text) || /(?![0-9])\p{N}/u.test(text))
+            return haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(from).key,normalizeSubtitleUnicode(to).key);
+        const numbers=text=>tokenizeSubtitleReferenceWords(text).filter(word=>word.numeric).map(word=>word.key);
+        return JSON.stringify(numbers(from))===JSON.stringify(numbers(to));
+    };
+    const edits=partial ? [] : [...projection.edits];
+    const reviews=(partial ? rawProjection : projection)?.reviewDifferences || [];
+    const add=(edit)=>{
+        if(edits.some(existing=>existing.start<edit.end && existing.end>edit.start))return;
+        edits.push(edit);
+    };
+    for(const item of reviews){
+        const {edit}=item;
+        if(item.side!=='difference' || originals?.has(item.signature) ||
+            !hasWords(edit.from) || !hasWords(edit.to) || !sameNumbers(edit.from,edit.to))continue;
+        // The source range can include separators around the matched phrase.
+        // Keep them in the rendered sentence, outside the alternate answer.
+        add({...edit,from:edit.from.replace(/^[\s,，、؛;،]+|[\s,，、؛;،]+$/gu,'')});
+    }
+    if(reference?.fullyCovered && !originals?.size && reviews.length){
+        const dehyphenate=text=>text.normalize('NFC').toLowerCase().replace(/(\p{L})[-‐‑](?=\p{L})/gu,'$1');
+        for(const edit of buildSubtitleReferenceDisplayEdits(raw,reference.text)){
+            if(edit.from!==edit.to && hasWords(edit.from) && dehyphenate(edit.from)===dehyphenate(edit.to) &&
+                /[-‐‑]/u.test(edit.from+edit.to))add(edit);
+        }
+    }
+    if(!partial && edits.length===projection.edits.length)return projection;
+    if(!edits.length)return null;
+    let text=raw;
+    for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))
+        text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
+    return {...projection,text,edits,changed:text!==raw,referenceTextApplied:false};
+};
+const selectSubtitleDisplay = ({cue,projection,reference,reading,completeMode,correctionEnabled,blankMode,choices}) => {
+    if(completeMode && !reference)return {text:cue?.text,correction:null};
+    // Reading can extend beyond the timed words; blanks stay inside the cue.
+    const partial=completeMode && !reference?.fullyCovered;
+    const correction=correctionEnabled ? (blankMode ?
+        buildSubtitlePracticeProjection(projection,{...choices,reference,partial}) : reading || projection) : null;
     if(!blankMode && reference)return {text:reading?.text ?? reference.text,correction};
-    const text=correction?.aligned || correction?.trusted ? correction.text : projection?.rawWithCompletedPrefix ?? cue?.text;
+    const text=correction?.aligned || correction?.trusted ? correction.text :
+        (!partial ? projection?.rawWithCompletedPrefix : null) ?? cue?.text;
     return {text,correction};
 };
 const findKnowledgePreciseSubtitleRanges = (source, subtitleText) => {
@@ -11543,6 +11585,7 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
     const renderBlank = (token, part, key) => {
         const answer = answers[token.index];
         const reviewWord=reviewParts.has(`${token.index}:${part.index}`);
+        const dualAnswer=part.accepted?.length>1;
         const value = answer?.values?.[part.index] || '';
         const confirmedShort = answer?.confirmedValues?.[part.index]!==undefined;
         const correct = !answer?.composing && isSubtitlePracticePartAccepted(part, value,answer?.confirmedValues?.[part.index]);
@@ -11561,10 +11604,11 @@ const SubtitlePractice = React.memo(({ subtitle, text, language, blankMode, font
                     readOnly={Boolean(answers[token.index]?.revealed)}
                     data-subtitle-blank={`${token.index}:${part.index}`}
                     data-subtitle-composing={answer?.composing?'true':'false'}
-                    data-subtitle-review-word={reviewWord || undefined} title={reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
+                    data-subtitle-review-word={reviewWord || undefined}
+                    title={dualAnswer?'原字幕或原文皆可作答':reviewWord?'錯題複習格':'每格是一個分詞單位；底線間隔表示分界'}
                     data-subtitle-part-complete={Boolean(answers[token.index]?.revealed) || correct}
                     data-subtitle-longer-answer-pending={pendingLonger || undefined}
-                    aria-label={`第 ${token.index + 1} 格${token.parts.filter(item => item.kind === 'letters').length > 1 ? `第 ${part.index + 1} 部分` : ''}：${answers[token.index]?.revealed ? '已揭示' : correct ? '正確' : '填空'}`}
+                    aria-label={`第 ${token.index + 1} 格${token.parts.filter(item => item.kind === 'letters').length > 1 ? `第 ${part.index + 1} 部分` : ''}：${answers[token.index]?.revealed ? '已揭示' : correct ? '正確' : dualAnswer ? '填空，接受原字幕或原文' : '填空'}`}
                     aria-description={showGuide ? `${pendingLonger ? '已符合短答案，可點擊採用目前答案，或繼續輸入較長答案。' : ''}字母位置提示：${guide}。底線代表尚未答出的字母。` : '雙擊：空白顯示答案，未答對清空，答對選取並複製'}
                     autoComplete="off" autoCorrect="off" autoCapitalize="none" spellCheck={false} enterKeyHint="next"
                     onChange={event => update(token, part, event.target.value, event.nativeEvent?.isComposing && committedCompositionRef.current!==`${token.index}:${part.index}`)}
@@ -22991,20 +23035,19 @@ ${userQ}`;
         });
     }, [referenceSubtitleActive, subtitleReferenceResolver, subtitles, currentIndex, embeddedKnowledgeText,
         embeddedKnowledgePlaybackProgressRef.current.maxSourceLine, embeddedKnowledgePlaybackProgressRef.current.anchorState, embeddedKnowledgePlaybackProgressRef.current.subtitleIndex]);
-    const currentSubtitlePresentation = useMemo(() => {
-        const cue=subtitles[currentIndex];
-        const {accepted,originals}=readReferenceChoices(currentSubtitleProjection,cue);
-        return applyCompleteSentenceReferencePreference(currentSubtitleProjection,cue,accepted,originals);
-    }, [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+    const currentSubtitleChoices = useMemo(() => readReferenceChoices(currentSubtitleProjection,subtitles[currentIndex]),
+        [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+    const currentSubtitlePresentation = useMemo(() =>
+        applyCompleteSentenceReferencePreference(currentSubtitleProjection,subtitles[currentIndex],currentSubtitleChoices.accepted,currentSubtitleChoices.originals),
+    [currentSubtitleProjection,subtitles,currentIndex,currentSubtitleChoices]);
     const completeSubtitleReference = useMemo(() => useReferenceSentences ?
         subtitleReferenceResolver.completeReference(currentSubtitlePresentation) : null,
     [useReferenceSentences,subtitleReferenceResolver,currentSubtitlePresentation]);
     const completeSubtitleReading = useMemo(() => {
         if(!completeSubtitleReference || isSubtitleBlankMode || !referenceSubtitleCorrectionEnabled)return null;
-        const choices=readReferenceChoices(currentSubtitleProjection,subtitles[currentIndex]);
-        return buildCompleteSubtitleReading(currentSubtitlePresentation,completeSubtitleReference,{...choices,rawProjection:currentSubtitleProjection});
-    },[completeSubtitleReference,isSubtitleBlankMode,referenceSubtitleCorrectionEnabled,currentSubtitlePresentation,currentSubtitleProjection,
-        subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+        return buildCompleteSubtitleReading(currentSubtitlePresentation,completeSubtitleReference,
+            {...currentSubtitleChoices,rawProjection:currentSubtitleProjection});
+    },[completeSubtitleReference,isSubtitleBlankMode,referenceSubtitleCorrectionEnabled,currentSubtitlePresentation,currentSubtitleProjection,currentSubtitleChoices]);
     const [subtitleLookup,setSubtitleLookup]=useState(null);
     const lookupCue=subtitles[currentIndex];
     const lookupKey=subtitleLookup && subtitleLookup.cue===lookupCue && subtitleLookup.index===currentIndex ? subtitleLookup.key : '';
@@ -24883,10 +24926,12 @@ ${userQ}`;
         else setEmbeddedKnowledgePanelHeight(height);
     };
     const effectiveSubtitleFontSize = Math.max(16, subtitleFontSize - 3);
-    const {text:displayedSubtitle,correction:subtitleDisplayCorrection} = selectSubtitleDisplay({
+    const {text:displayedSubtitle,correction:subtitleDisplayCorrection} = useMemo(() => selectSubtitleDisplay({
         cue:subtitles[currentIndex],projection:currentSubtitlePresentation,reference:completeSubtitleReference,reading:completeSubtitleReading,
-        completeMode:useReferenceSentences,correctionEnabled:referenceSubtitleCorrectionEnabled,blankMode:isSubtitleBlankMode
-    });
+        completeMode:useReferenceSentences,correctionEnabled:referenceSubtitleCorrectionEnabled,blankMode:isSubtitleBlankMode,
+        choices:{...currentSubtitleChoices,rawProjection:currentSubtitleProjection}
+    }),[subtitles,currentIndex,currentSubtitlePresentation,completeSubtitleReference,completeSubtitleReading,
+        useReferenceSentences,referenceSubtitleCorrectionEnabled,isSubtitleBlankMode,currentSubtitleChoices,currentSubtitleProjection]);
     const subtitleDisplayText = displayedSubtitle || (subtitles.length ? '目前時間沒有對應字幕' : mediaSrc ? '此影音尚未載入字幕' : '請先載入影音與字幕');
     // The divider keeps the top reference/media panel and the subtitle panel as
     // one adjustable reading surface.  The subtitle card itself flexes into all

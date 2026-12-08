@@ -562,6 +562,8 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         for(const accepted of ['flock','block','BLOCK']) {
             const render=setup();let nodes=render(props), input=fields(nodes)[1];
             assert.equal(input.props.style.borderBottomColor,'#dc2626');
+            assert.equal(input.props.title,'原字幕或原文皆可作答');
+            assert.match(input.props['aria-label'],/接受原字幕或原文/u);
             assert.equal(fields(nodes)[0].props.style.borderBottomColor,undefined);
             assert.equal(nodes.filter(n=>n.props?.['data-subtitle-other-answer']).length,0,'do not leak either answer');
             type(input,accepted);nodes=render(props);input=fields(nodes)[1];

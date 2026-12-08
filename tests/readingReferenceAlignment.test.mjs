@@ -296,7 +296,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const cue={text:'おはよう朝ごはんを食べます。',start:7.37,end:12.56};
   assert.equal(resolver.resolve(cue,{sourceLine:6,sequential:true}).aligned,undefined,'a forward-only window excludes the start');
   const start=source.indexOf('    const currentSubtitleProjection = useMemo');
-  const end=source.indexOf('    const currentSubtitlePresentation',start);
+  const end=source.indexOf('    const currentSubtitleChoices',start);
   const result=vm.runInNewContext(source.slice(start,end)+'\ncurrentSubtitleProjection',{
    useMemo:fn=>fn(),referenceSubtitleActive:true,subtitleReferenceResolver:resolver,currentIndex:1,
    subtitles:[{text:'日本語の挨拶と教室の言葉朝起きました。'},cue,{text:'いただきます。'}],
