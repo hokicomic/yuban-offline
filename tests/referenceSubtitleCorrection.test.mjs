@@ -14,7 +14,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const marker = source.split('\n').find(line => line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
     const sentenceHelpers = source.slice(source.indexOf('const isAbbreviation ='), source.indexOf('const extractJsonObjectFromText ='));
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
-    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getUnicodeReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
+    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const splitSubtitlePracticeGraphemes =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,buildCompleteSubtitleReading,selectSubtitleDisplay,getSubtitleCorrectionDisplayRanges,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getUnicodeReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
     test('seeking directly to a repeated cue uses a wider two-sided context: '+file,()=>{
         for(const [question,lead,anchor,repeat,stop] of [
@@ -127,13 +127,16 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.equal(corrected.text,reference.replace('boathouse','boat house'));
         }
         const separated=[previous,opening,{...ending,start:16}];
-        assert.equal(api.groupSubtitlesByReferenceSentences(separated,index,[previous,base]).length,3);
+        const separatedBase=[previous,opening,separated[2]];
+        assert.equal(api.groupSubtitlesByReferenceSentences(separated,index,separatedBase),separatedBase,
+            'never use a reference sentence to merge across a gap');
         const partialOpening={...opening,text:'That will still require plain old hard thinking,'};
         const initials={...ending,text:'what E.B.',end:16};
         const partial=[previous,partialOpening,initials];
         const mergedPartial={...partialOpening,end:16,text:partialOpening.text+' '+initials.text};
-        assert.equal(api.groupSubtitlesByReferenceSentences(partial,index,[previous,mergedPartial]),partial,
-            'a period in initials inside the source sentence does not authorize a new span');
+        const partialBase=[previous,mergedPartial];
+        assert.equal(api.groupSubtitlesByReferenceSentences(partial,index,partialBase),partialBase,
+            'a period in initials does not prove completion or invalidate the existing subtitle');
     });
     test('existing multilingual merges can keep their timing when a leading omission is verified: ' + file, () => {
         for (const [intro,opening,ending,missing] of [
@@ -240,6 +243,84 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
             assert.notEqual(match.trusted,true);
             assert.equal(match.text,raw);
         }
+    });
+    test('whole-reference mode displays complete source or the entire existing caption: '+file,()=>{
+        for(const [ref,raw,tail] of [
+            ['The delegates carefully reviewed the report—then signed it, before returning home.',
+                'The delegates carefully reviewed the report then signed it.','before returning home.'],
+            ['本を読みましたが、まだ返していません。','本を読みましたが','まだ返していません。'],
+            ['هذه نتيجة الاختبار، وسنرسل التقرير الكامل غدًا.','هذه نتيجة الاختبار','وسنرسل التقرير الكامل غدًا.'],
+            ['Café del Mar 是旅途的起點，下一站才是海邊。','Cafe\u0301 del Mar 是旅途的起點','下一站才是海邊。'],
+        ]){
+            const cue={text:raw,start:2,end:5};
+            const engine=resolver(ref),projection=engine.resolveInTimeline([cue],0);
+            assert.equal(projection.aligned,true,raw);
+            const reference=engine.completeReference(projection);
+            assert.equal(reference.text,ref);
+            assert.equal(reference.fullyCovered,false);
+            const reading=api.buildCompleteSubtitleReading(projection,reference);
+            const state={cue,projection,reference,completeMode:true};
+            assert.equal(api.selectSubtitleDisplay({...state,reading,correctionEnabled:true}).text,ref);
+            assert.equal(api.selectSubtitleDisplay({...state,correctionEnabled:false}).text,ref);
+            const exercise=api.selectSubtitleDisplay({...state,reading,correctionEnabled:true,blankMode:true});
+            assert.equal(exercise.text,raw);
+            assert.equal(exercise.correction,null);
+            assert.equal(api.selectSubtitleDisplay({...state,reference:null,correctionEnabled:true}).text,raw);
+            assert.ok(api.getSubtitleCorrectionDisplayRanges(reading).every(range=>range.end<=ref.indexOf(tail)));
+            assert.equal(cue.start,2);
+            assert.equal(cue.end,5);
+        }
+    });
+    test('whole-reference mode leaves the original practice unit intact across an edition mismatch: '+file,()=>{
+        const first={text:'The committee considered the proposals',start:5,end:7};
+        const last={text:'and approved the entire plan.',start:7,end:11};
+        const unit={text:first.text+' '+last.text,start:5,end:11};
+        const base=[unit];
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\nThe audience departed long before the concert finished.');
+        assert.equal(api.groupSubtitlesByReferenceSentences([first,last],index,base),base);
+        const engine=api.createSubtitleReferenceResolver(index);
+        const projection=engine.resolve(unit);
+        const reference=engine.completeReference(projection);
+        assert.equal(reference,null);
+        assert.equal(api.selectSubtitleDisplay({cue:unit,projection,reference,completeMode:true,correctionEnabled:true}).text,unit.text);
+        const noBoundary=resolver('The committee considered the proposals and approved the entire plan');
+        const matched=noBoundary.resolve(unit);
+        assert.equal(matched.aligned,true);
+        assert.equal(noBoundary.completeReference(matched),null);
+        assert.equal(api.selectSubtitleDisplay({cue:unit,projection:matched,completeMode:true,correctionEnabled:true}).text,unit.text);
+    });
+    test('the original sentence is chosen before difficult wording is confirmed: '+file,()=>{
+        const head='And I must tell you that when I received the';
+        const raw=head+' marked-up report, in thought all covered with scrolls and symbols, I was quite alarmed.';
+        const ref=head+' marked-up report and saw it all covered with scrawls and symbols, I was quite alarmed.';
+        const cue={text:raw,start:5,end:15};
+        const engine=resolver(ref);
+        const projection=engine.resolve(cue);
+        assert.equal(projection.aligned,true);
+        assert.ok(projection.reviewDifferences.length>0);
+        const reference=engine.completeReference(projection);
+        const reading=api.buildCompleteSubtitleReading(projection,reference);
+        assert.equal(reference.fullyCovered,true);
+        assert.equal(reading.text,ref);
+        assert.equal(reading.reviewDifferences,projection.reviewDifferences);
+        const signatures=new Set(projection.reviewDifferences.map(item=>item.signature));
+        const original=api.applySubtitleReferencePreference(projection,null,signatures);
+        assert.equal(api.buildCompleteSubtitleReading(original,reference,{originals:signatures,rawProjection:projection}).text,raw);
+        const firstOnly=new Set([projection.reviewDifferences[0].signature]);
+        const mixed=api.buildCompleteSubtitleReading(projection,reference,{originals:firstOnly});
+        assert.match(mixed.text,/in thought all covered with scrawls/u);
+    });
+    test('original sentence selection follows source offsets across a soft wrap and rejects unresolved repeats: '+file,()=>{
+        const text='After everyone had arrived, the delegates\nreviewed the whole report before leaving.';
+        const cue={text:'reviewed the whole report before leaving.',start:1,end:4};
+        const engine=resolver(text);
+        const reference=engine.completeReference(engine.resolve(cue));
+        assert.equal(reference.text,text.replace('\n',' '));
+        assert.deepEqual(Array.from(reference.ranges,range=>[range.sourceLine,range.start,range.end]),[[1,0,41],[2,0,41]]);
+        const repeated=resolver(text+'\n\n'+text);
+        const uncertain=repeated.resolve(cue);
+        assert.match(uncertain.reason,/ambiguous/u);
+        assert.equal(repeated.completeReference(uncertain),null);
     });
     test('full-reference sentence practice joins adjacent timed cues and retains raw captions: ' + file, () => {
         const first='After a quick wash, Vera dons her morning gear—a polo shirt with a Ralph Lauren logo so big that it covers her entire left breast';

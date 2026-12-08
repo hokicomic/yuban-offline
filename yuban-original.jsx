@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.381 · compound-sentence-anchors";
+const APP_VERSION = "v5.382 · whole-reference-or-caption";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7424,7 +7424,77 @@ const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) =>
     const sentences = getSubtitleGroupingSentences(index.entries);
     const grouped = groupWordStrategySubtitles(cues,sentences);
     const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,sentences);
-    return preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index);
+    if (baseSegments === cues) return referenceSegments;
+    const verified = preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index);
+    return retainSubtitleTimelineFallback(baseSegments,verified,index);
+};
+
+// Choose between corresponding runs of the two timelines. The original
+// practice units are the fallback. A regrouping must account for all text
+// and share the run's outer timestamps.
+const retainSubtitleTimelineFallback = (base,verified,index) => {
+    const byStart=new Map(verified.map((cue,i)=>[cue.start,i]));
+    const compact=text=>text.replace(/\s+/gu,'');
+    const joined=cues=>compact(cues.map(cue=>cue.text).join(''));
+    let resolver, entries, sourcePositions;
+    const canResegment = (from,to,baseline) => {
+        if(from===to && verified[from].sourceCues?.length)return true;
+        if(baseline.length===1 && from===to)return false;
+        resolver ||= createSubtitleReferenceResolver(index);
+        entries ||= index.entries;
+        sourcePositions ||= new Map(entries.map((entry,i)=>[entry.sourceLine,i]));
+        const anchors=[];
+        for(let i=from;i<=to;i++){
+            const cue=verified[i],projection=resolver.resolveInTimeline(verified,i);
+            const reference=resolver.completeReference(projection);
+            const first=projection.ranges[0],last=projection.ranges.at(-1);
+            const entry=first && entries[sourcePositions.get(first.sourceLine)];
+            const wholeLabel=projection.trusted && projection.ranges.length===1 && first.start===0 &&
+                first.end===entry?.raw.trimEnd().length && !/\p{Sentence_Terminal}/u.test(entry.raw) &&
+                normalizeSubtitleUnicode(entry.raw).key===normalizeSubtitleUnicode(cue.text).key;
+            if(reference?.fullyCovered || wholeLabel)anchors.push({i,first,last});
+            else if(reference)return false; // A proven partial match cannot authorize cutting the baseline.
+        }
+        // A smart estimate can straddle an observed cue boundary. When the
+        // next original cue has a verified start, restore that observed cut.
+        if(anchors.length && baseline.slice(1).some(unit=>!byStart.has(unit.start)) &&
+            anchors.some(anchor=>anchor.i>from) && to>from)return true;
+        if(anchors[0]?.i!==from || anchors.at(-1)?.i!==to)return false;
+        return anchors.slice(1).every(({i,first},at)=>{
+            const previous=anchors[at],last=previous.last;
+            if(first.sourceLine<last.sourceLine || first.sourceLine===last.sourceLine && first.start<last.end)return false;
+            if(i===previous.i+1)return true;
+            // Unresolved cues may retain their original cut when independently
+            // aligned neighbours bracket that many standalone source sentences.
+            const between=entries.slice(sourcePositions.get(last.sourceLine)+1,sourcePositions.get(first.sourceLine));
+            return between.length===i-previous.i-1 && between.every(({raw,sourceLine},index)=>
+                sourceLine>(between[index-1]?.sourceLine ?? last.sourceLine)+1 &&
+                getUnicodeReferenceSentences(raw).length===1 && /\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*\s*$/u.test(raw)) &&
+                first.sourceLine>between.at(-1).sourceLine+1;
+        });
+    };
+    const result=[];
+    let changed=false;
+    for(let i=0;i<base.length;i++){
+        const first=base[i],from=byStart.get(first.start);
+        if(from===undefined){result.push(first);continue;}
+        let last=i,to=from;
+        while(base[last].end!==verified[to].end){
+            if(base[last].end<verified[to].end && last+1<base.length && base[last+1].start<verified[to].end)last++;
+            else if(verified[to].end<base[last].end && to+1<verified.length && verified[to+1].start<base[last].end)to++;
+            else break;
+        }
+        const candidate=verified.slice(from,to+1),baseline=base.slice(i,last+1);
+        if(last===i && to===from && first.end===candidate[0].end && first.text===candidate[0].text){
+            result.push(candidate[0]);changed ||= first!==candidate[0];continue;
+        }
+        const complete=base[last].end===verified[to].end && !(base[last+1]?.start<base[last].end) &&
+            !(base[i-1]?.end>first.start) && joined(baseline)===joined(candidate);
+        if(!complete || !canResegment(from,to,baseline)){result.push(first);continue;}
+        result.push(...candidate);i=last;changed=true;
+    }
+    if(!changed)return base;
+    return result.length===verified.length && result.every((cue,i)=>cue===verified[i]) ? verified : result;
 };
 
 // Keep an existing merge only when it uses whole original cues, with the
@@ -7512,6 +7582,10 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
     return changed ? result : cues;
 };
 
+const maskSubtitleLineEndFootnote = (text, keepOffsets=false) =>
+    text.replace(/(\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*)(\*\d{1,4})(?=[\t ]*$)/u,
+        (_,ending,note)=>ending+(keepOffsets?' '.repeat(note.length):''));
+
 const getSubtitleGroupingSentences = entries => {
     const sentences=[];
     let paragraph=[],lastLine=-2;
@@ -7528,7 +7602,7 @@ const getSubtitleGroupingSentences = entries => {
         if(isTitleLike(raw.trim())){flush();continue;}
         // Keep end-of-line ebook footnotes out of the next sentence's
         // opening words. The original entries and highlight offsets are unchanged.
-        paragraph.push(raw.replace(/(\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*)\*\d{1,4}(?=[\t ]*$)/u,'$1'));
+        paragraph.push(maskSubtitleLineEndFootnote(raw));
     }
     flush();
     return sentences;
@@ -8225,6 +8299,68 @@ const locateCompleteSubtitleReferenceContext = (words,tokens,lineTexts,starts,ra
     return locateSubtitleReferenceContext(words,tokens,lineTexts,[start],raw,{...options,completeEnd:end});
 };
 
+// Use the aligned offsets to locate the surrounding original sentence.
+// Sentence selection reads the document and has no authority over playback.
+const createCompleteSubtitleReferenceSelector = entries => {
+    const paragraphs=new Map();
+    let paragraph,last=-2;
+    for(const [position,entry] of entries.entries()){
+        if(entry.sourceLine!==last+1 || !paragraph)paragraph={lines:[],length:0};
+        last=entry.sourceLine;
+        if(isTitleLike(entry.raw.trim())){paragraph=null;continue;}
+        const line={...entry,position,offset:paragraph.length};
+        paragraph.lines.push(line);
+        paragraph.length+=line.raw.length+1;
+        paragraphs.set(line.sourceLine,{paragraph,line});
+    }
+    const select = ranges => {
+        const first=paragraphs.get(ranges[0].sourceLine),last=paragraphs.get(ranges.at(-1).sourceLine);
+        if(!first || !last)return null;
+        if(first.paragraph!==last.paragraph){
+            const parts=[];
+            let start=0;
+            for(let i=1;i<=ranges.length;i++){
+                if(i<ranges.length && paragraphs.get(ranges[i].sourceLine)?.paragraph===paragraphs.get(ranges[start].sourceLine)?.paragraph)continue;
+                if(start>0 && paragraphs.get(ranges[start].sourceLine)?.line.position!==
+                    paragraphs.get(ranges[start-1].sourceLine)?.line.position+1)return null;
+                const part=select(ranges.slice(start,i));
+                if(!part?.fullyCovered)return null;
+                parts.push(part);start=i;
+            }
+            return {text:compactSubtitleReferenceLines(parts.map(part=>part.text).join('\n\n')),
+                ranges:parts.flatMap(part=>part.ranges),fullyCovered:true,before:'',after:''};
+        }
+        const {paragraph}=first;
+        if(!paragraph.sentences){
+            paragraph.text=paragraph.lines.map(line=>maskSubtitleLineEndFootnote(line.raw,true)).join('\n');
+            // Soft wraps should preserve offsets without being sentence breaks.
+            paragraph.sentences=getUnicodeReferenceSentences(paragraph.text.replace(/\n/g,' '))
+                .map(({index,text})=>({start:index+text.length-text.trimStart().length,end:index+text.trimEnd().length}));
+        }
+        const start=first.line.offset+ranges[0].start,end=last.line.offset+ranges.at(-1).end;
+        const index=paragraph.sentences.findIndex(sentence=>sentence.end>start && sentence.start<=start);
+        const lastIndex=paragraph.sentences.findIndex(sentence=>sentence.end>=end && sentence.start<end);
+        if(index<0 || lastIndex<index)return null;
+        const sentenceStart=paragraph.sentences[index].start,sentenceEnd=paragraph.sentences[lastIndex].end;
+        const {text}=paragraph;
+        if(!/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*$/u.test(text.slice(sentenceStart,sentenceEnd)))return null;
+        const outside=/[\p{L}\p{M}\p{N}]/u;
+        const fullyCovered=!outside.test(text.slice(sentenceStart,start)+text.slice(end,sentenceEnd));
+        // One timed unit can contain multiple sentences. Keep them together
+        // only when both outer boundaries are covered.
+        if(lastIndex!==index && !fullyCovered)return null;
+        const lines=paragraph.lines.filter(line=>line.offset<sentenceEnd && line.offset+line.raw.length>sentenceStart);
+        const sentenceRanges=lines.map(({sourceLine,raw,offset})=>{
+            const start=Math.max(sentenceStart-offset,0),end=Math.min(sentenceEnd-offset,raw.length);
+            return {sourceLine,start,end,text:raw.slice(start,end)};
+        });
+        const clean=value=>cleanSubtitleMarkdown(compactSubtitleReferenceLines(value));
+        return {text:clean(text.slice(sentenceStart,sentenceEnd)),ranges:sentenceRanges,fullyCovered,
+            before:clean(text.slice(sentenceStart,start)),after:clean(text.slice(end,sentenceEnd))};
+    };
+    return projection=>projection?.aligned && projection.ranges.length ? select(projection.ranges) : null;
+};
+
 const createSubtitleReferenceResolver = searchIndex => {
     let unicodeResolver=null,readingResolver=null;
     const tokens = [], postings = new Map(), lineTexts = new Map(), lineStarts = new Map(), lineEnds = new Map();
@@ -8837,7 +8973,12 @@ const createSubtitleReferenceResolver = searchIndex => {
         });
         return matched.aligned ? {raw,...matched} : local;
     };
-    return { resolve, resolveFollowing, resolveWithNeighbours, resolveInTimeline, tokenCount: tokens.length, hasHighlight };
+    let selectCompleteReference;
+    const completeReference = projection => {
+        selectCompleteReference ||= createCompleteSubtitleReferenceSelector(searchIndex?.entries || []);
+        return selectCompleteReference(projection);
+    };
+    return { resolve, resolveFollowing, resolveWithNeighbours, resolveInTimeline, completeReference, tokenCount: tokens.length, hasHighlight };
 };
 const applySubtitleReferenceBoundaryAcceptance = (projection, accepted) => {
     if (!(projection?.trusted || projection?.aligned) || !accepted?.size) return projection;
@@ -9006,6 +9147,37 @@ const applySubtitleReferencePreference = (projection, accepted, originals) => {
         acceptedBoundaryCount:confirmed.acceptedBoundaryCount || 0,acceptedReviewCount:confirmed.acceptedReviewCount || 0,
         pendingReviewCount:awaitingChoice.length,provisionalReviewCount:preferred.length,provisionalReviewSignatures:preferred.map(item=>item.signature),
         originalReviewCount:pending.length-awaitingChoice.length};
+};
+const buildCompleteSubtitleReading = (projection, reference, {originals,accepted,rawProjection=projection}={}) => {
+    if(!reference)return null;
+    const includesWords=text=>/[\p{L}\p{M}\p{N}]/u.test(text);
+    const prefix=includesWords(reference.before) && reference.text.startsWith(reference.before)?reference.before:'';
+    const suffix=includesWords(reference.after) && reference.text.endsWith(reference.after)?reference.after:'';
+    let middle=reference.text.slice(prefix.length,reference.text.length-suffix.length);
+    if(originals?.size){
+        // Preview every other source choice independently. The exercise and
+        // persisted decisions continue to use the original timed projection.
+        const preview=new Set(accepted);
+        for(const item of rawProjection.reviewDifferences || [])
+            if(!originals.has(item.signature))preview.add(item.signature);
+        middle=applySubtitleReferenceBoundaryAcceptance(rawProjection,preview).text;
+    }
+    const edits=buildSubtitleReferenceDisplayEdits(projection.raw,middle);
+    const extendedContext=(point,text)=>({start:point,end:point,text,kind:'context'});
+    if(prefix)edits.unshift(extendedContext(0,prefix));
+    if(suffix)edits.push(extendedContext(projection.raw.length,suffix));
+    const text=prefix+middle+suffix;
+    return {...projection,text,changed:text!==projection.raw,edits};
+};
+const selectSubtitleDisplay = ({cue,projection,reference,reading,completeMode,correctionEnabled,blankMode}) => {
+    // A reading reference may extend beyond the timed words. Keep those
+    // unplayed words out of dictation by using the existing caption there.
+    if(completeMode && (!reference || (blankMode && !reference.fullyCovered)))
+        return {text:cue?.text,correction:null};
+    const correction=correctionEnabled ? (blankMode ? projection : reading || projection) : null;
+    if(!blankMode && reference)return {text:reading?.text ?? reference.text,correction};
+    const text=correction?.aligned || correction?.trusted ? correction.text : projection?.rawWithCompletedPrefix ?? cue?.text;
+    return {text,correction};
 };
 const findKnowledgePreciseSubtitleRanges = (source, subtitleText) => {
     // Exact short fragments need no correction inference. For transcription
@@ -10457,7 +10629,7 @@ const getSubtitleCorrectionDisplayRanges = projection => {
     const ranges = [];
     let offset = 0;
     for (const edit of [...projection.edits].sort((a, b) => a.start - b.start || a.end - b.end)) {
-        if (edit.text) ranges.push({ start: edit.start + offset, end: edit.start + offset + edit.text.length });
+        if (edit.text && edit.kind !== 'context') ranges.push({ start: edit.start + offset, end: edit.start + offset + edit.text.length });
         else if (edit.kind === 'duplicate') {
             const previous = projection.raw.slice(0, edit.start).match(/[\p{L}\p{M}\p{N}'’]+$/u);
             if (previous) ranges.push({ start: edit.start + offset - previous[0].length, end: edit.start + offset });
@@ -22824,6 +22996,15 @@ ${userQ}`;
         const {accepted,originals}=readReferenceChoices(currentSubtitleProjection,cue);
         return applyCompleteSentenceReferencePreference(currentSubtitleProjection,cue,accepted,originals);
     }, [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+    const completeSubtitleReference = useMemo(() => useReferenceSentences ?
+        subtitleReferenceResolver.completeReference(currentSubtitlePresentation) : null,
+    [useReferenceSentences,subtitleReferenceResolver,currentSubtitlePresentation]);
+    const completeSubtitleReading = useMemo(() => {
+        if(!completeSubtitleReference || isSubtitleBlankMode || !referenceSubtitleCorrectionEnabled)return null;
+        const choices=readReferenceChoices(currentSubtitleProjection,subtitles[currentIndex]);
+        return buildCompleteSubtitleReading(currentSubtitlePresentation,completeSubtitleReference,{...choices,rawProjection:currentSubtitleProjection});
+    },[completeSubtitleReference,isSubtitleBlankMode,referenceSubtitleCorrectionEnabled,currentSubtitlePresentation,currentSubtitleProjection,
+        subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
     const [subtitleLookup,setSubtitleLookup]=useState(null);
     const lookupCue=subtitles[currentIndex];
     const lookupKey=subtitleLookup && subtitleLookup.cue===lookupCue && subtitleLookup.index===currentIndex ? subtitleLookup.key : '';
@@ -22871,12 +23052,13 @@ ${userQ}`;
     };
     const captionCue = subtitles[currentIndex];
     const correctionOptions = useMemo(()=>{
-        if(!referenceSubtitleActive || !referenceSubtitleCorrectionEnabled || isSubtitleBlankMode || !currentSubtitleProjection)return [];
+        if(!referenceSubtitleActive || !referenceSubtitleCorrectionEnabled || isSubtitleBlankMode ||
+            !currentSubtitleProjection || (useReferenceSentences && !completeSubtitleReference))return [];
         const {accepted,originals}=readReferenceChoices(currentSubtitleProjection,captionCue);
         return [...(currentSubtitleProjection.boundaryOmissions || []),...(currentSubtitleProjection.reviewDifferences || [])]
             .map(suggestion=>({suggestion,choice:accepted?.has(suggestion.signature)?'text':originals?.has(suggestion.signature)?'original':null}));
     },[referenceSubtitleActive,referenceSubtitleCorrectionEnabled,isSubtitleBlankMode,currentSubtitleProjection,captionCue,
-        referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
+        useReferenceSentences,completeSubtitleReference,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
     const openCaptionCorrection = useCallback((keys,anchor)=>{
         setCaptionPopover(previous=>previous?.type==='correction' && previous.cue===captionCue && previous.keys.join()===keys.join()
             ? null : {type:'correction',cue:captionCue,keys,anchor});
@@ -24701,7 +24883,11 @@ ${userQ}`;
         else setEmbeddedKnowledgePanelHeight(height);
     };
     const effectiveSubtitleFontSize = Math.max(16, subtitleFontSize - 3);
-    const subtitleDisplayText = (referenceSubtitleCorrectionEnabled && (currentSubtitlePresentation?.aligned || currentSubtitlePresentation?.trusted) ? currentSubtitlePresentation.text : (currentSubtitlePresentation?.rawWithCompletedPrefix ?? subtitles[currentIndex]?.text)) || (subtitles.length ? '目前時間沒有對應字幕' : mediaSrc ? '此影音尚未載入字幕' : '請先載入影音與字幕');
+    const {text:displayedSubtitle,correction:subtitleDisplayCorrection} = selectSubtitleDisplay({
+        cue:subtitles[currentIndex],projection:currentSubtitlePresentation,reference:completeSubtitleReference,reading:completeSubtitleReading,
+        completeMode:useReferenceSentences,correctionEnabled:referenceSubtitleCorrectionEnabled,blankMode:isSubtitleBlankMode
+    });
+    const subtitleDisplayText = displayedSubtitle || (subtitles.length ? '目前時間沒有對應字幕' : mediaSrc ? '此影音尚未載入字幕' : '請先載入影音與字幕');
     // The divider keeps the top reference/media panel and the subtitle panel as
     // one adjustable reading surface.  The subtitle card itself flexes into all
     // remaining vertical space, so no empty strip is left below it.
@@ -25894,16 +26080,20 @@ ${userQ}`;
                                             <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap">
                                                 <input type="checkbox" checked={referenceSubtitleCorrectionEnabled} onChange={event=>setReferenceSubtitleCorrectionEnabled(event.target.checked)} />參照校正字幕
                                             </label>
-                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="只有能對應同一句原文的相鄰字幕才合併，並沿用字幕檔的原始時間。">
+                                            <label className="inline-flex cursor-pointer items-center gap-1 whitespace-nowrap" title="能定位時顯示完整原文，否則沿用字幕。播放和填空依字幕時間範圍。">
                                                 <input type="checkbox" checked={useReferenceSentences} onChange={event=>setUseReferenceSentences(event.target.checked)} />原文完整句
                                             </label>
                                             <span role="status" aria-label="本句文本對照狀態" aria-live="polite" title={subtitleReferenceStatus.text}
                                                 className={`whitespace-nowrap text-[11px] ${subtitleReferenceStatus.tone}`}>
-                                                {currentSubtitlePresentation?.reviewDifferences?.length > 0 && referenceSubtitleCorrectionEnabled
+                                                {useReferenceSentences && currentSubtitlePresentation?.aligned && !completeSubtitleReference
+                                                    ? '句界未確認・沿用字幕'
+                                                    : currentSubtitlePresentation?.reviewDifferences?.length > 0 && referenceSubtitleCorrectionEnabled
                                                     ? (currentSubtitlePresentation.pendingReviewCount ? `待確認 ${currentSubtitlePresentation.pendingReviewCount} 處` : '已依原字幕')
                                                     : subtitleReadingState?.pending && subtitleReadingState.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && !currentSubtitleProjection?.aligned
                                                         ? '比對讀音中…' : subtitleReferenceStatus.text}
                                             </span>
+                                            {completeSubtitleReference && !completeSubtitleReference.fullyCovered &&
+                                                <span className="whitespace-nowrap text-[11px] text-slate-500">播放對應片段</span>}
                                             {currentSubtitlePresentation?.candidates?.length > 1 && <button type="button" aria-expanded={captionPopover?.type==='candidates'}
                                                 onClick={event=>{
                                                     const anchor=event.currentTarget;
@@ -25916,9 +26106,10 @@ ${userQ}`;
                                     focusedReviewEntry={reviewWrongWordsOnly && currentReviewPracticeEntry?.words.length ? currentReviewPracticeEntry : null}
                                     reviewTarget={reviewSession?.document.entries.find(entry=>entry.id===selectedReviewId && findReviewCue([subtitles[currentIndex]].filter(Boolean),entry)===0) || reviewSession?.document.entries.find(entry=>!entry.mastered && (entry.originalText===subtitles[currentIndex]?.text && Math.abs(entry.start-Number(subtitles[currentIndex]?.start))<.05 || subtitles[currentIndex]?.sourceCues?.some(cue=>cue.text===entry.originalText && Math.abs(cue.start-entry.start)<.05)))} reviewContext={reviewSession} onReviewRecord={onReviewRecord} subtitle={subtitles[currentIndex]} text={subtitleDisplayText} language={trackLanguage}
                                     furiganaSettings={furiganaSettings}
-                                    furiganaReferenceRanges={currentSubtitlePresentation?.aligned ? currentSubtitlePresentation.ranges : null}
+                                    furiganaReferenceRanges={!isSubtitleBlankMode && completeSubtitleReference ? completeSubtitleReference.ranges :
+                                        currentSubtitlePresentation?.aligned ? currentSubtitlePresentation.ranges : null}
                                     contextNameHints={subtitlePracticeNameHints}
-                                    correction={referenceSubtitleCorrectionEnabled ? currentSubtitlePresentation : null}
+                                    correction={subtitleDisplayCorrection}
                                     correctionOptions={correctionOptions} onCorrectionClick={openCaptionCorrection}
                                     blankMode={isSubtitleBlankMode} fontSize={fittedSubtitleFontSize}
                                     textRef={subtitleTextRef}

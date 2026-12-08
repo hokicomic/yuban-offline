@@ -184,7 +184,8 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const result=api.createSubtitleReferenceResolver(index).resolveWithNeighbours(timed[0],null,timed[1]);
   assert.equal(api.applySubtitleReferencePreference(result).text,reference);
   for(const invalid of [{...smart[0],end:184},{...smart[0],text:merged.replace('without wearing','')}])
-   assert.equal(practiceTimeline(cues,index,[invalid,smart[1]])[0],cues[0]);
+   assert.equal(practiceTimeline(cues,index,[invalid,smart[1]])[0],invalid,
+       'when the new group cannot replace the entire original unit, keep the existing unit');
  });
  test('separately timed sentences stay separate across writing systems even if joined by smart mode: '+file,()=>{
   for(const [first,last,stop] of [
