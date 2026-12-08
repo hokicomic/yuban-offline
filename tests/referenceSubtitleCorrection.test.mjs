@@ -14,7 +14,7 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
     const marker = source.split('\n').find(line => line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
     const sentenceHelpers = source.slice(source.indexOf('const isAbbreviation ='), source.indexOf('const extractJsonObjectFromText ='));
     const helpers = source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='), source.indexOf('const MarkdownView ='));
-    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const SubtitlePractice =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,buildCompleteSubtitleReading,selectSubtitleDisplay,getSubtitleCorrectionDisplayRanges,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getUnicodeReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,updateSubtitlePracticeAnswer,isSubtitlePracticeAnswerCorrect,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
+    const api = vm.runInNewContext(marker + '\n' + sentenceHelpers + helpers + source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const SubtitlePractice =')) + source.slice(source.indexOf('const getSubtitleCorrectionDisplayRanges ='),source.indexOf('const SUBTITLE_DELETION_GAP_STYLE =')) + '\n({buildSubtitleReferenceDisplayEdits,buildCompleteSubtitleReading,reviewPartialSubtitleDifferences,selectSubtitleDisplay,getSubtitleCorrectionDisplayRanges,getSubtitleCorrectionDeletionMarkers,applyCompleteSentenceReferencePreference,generateSmartSubtitles,groupSubtitlesByReferenceSentences,getUnicodeReferenceSentences,getSubtitleReferenceSentenceText,buildSubtitlePracticeDualTokens,updateSubtitlePracticeAnswer,isSubtitlePracticeAnswerCorrect,createSubtitleReferenceResolver, buildKnowledgeOriginalSearchIndex, findKnowledgePreciseSubtitleRanges, applySubtitleReferenceBoundaryAcceptance, applySubtitleReferencePreference, getSubtitleReferenceStatus})');
     const resolver = text => api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n' + text));
     test('seeking directly to a repeated cue uses a wider two-sided context: '+file,()=>{
         for(const [question,lead,anchor,repeat,stop] of [
@@ -367,6 +367,29 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
                 completeMode:true,correctionEnabled:true,blankMode:true});
             assert.equal(selection.text,expected);
         }
+    });
+    test('verified changes inside a partial cue are selectable and give two dictation answers: '+file,()=>{
+        const cue={text:"So what I was reading on the manuscript pages included not only the writer's original typing, but layers of rewriting and revision in two sets of handwriting—the writer's own and the copy editor's—to say nothing of the copy editorial directives indicated by those mysterious scrolls and symbols.",start:437.89,end:458.7};
+        const reference="Mind you, we’re even further back in the paper era than in the garden-party story, so what I was reading on the manuscript pages included not only the writer’s original typing but layers of rewriting and revision in two sets of handwriting—the writer’s own and the copy editor’s—to say nothing of the copyeditorial directives indicated by those mysterious scrawls and symbols.";
+        const engine=resolver(reference),matched=engine.resolve(cue),complete=engine.completeReference(matched);
+        assert.equal(complete.fullyCovered,false);
+        const rawProjection=api.reviewPartialSubtitleDifferences(matched,complete);
+        assert.deepEqual(Array.from(rawProjection.reviewDifferences,item=>item.text),['copy editorial → copyeditorial','scrolls → scrawls']);
+        const projection=api.applySubtitleReferencePreference(rawProjection);
+        const display=api.selectSubtitleDisplay({cue,projection,reference:complete,completeMode:true,
+            blankMode:true,correctionEnabled:true,choices:{rawProjection}});
+        assert.match(display.text,/^So what/u);
+        const dual=api.buildSubtitlePracticeDualTokens(display.text,'en-US',null,display.correction).filter(token=>token.corrected);
+        assert.deepEqual(Array.from(dual,token=>Array.from(token.parts[0].accepted)),[
+            ['copyeditorial','copy editorial'],['scrawls','scrolls'],
+        ]);
+        for(const token of dual)for(const value of token.parts[0].accepted)
+            assert.equal(api.isSubtitlePracticeAnswerCorrect(token,api.updateSubtitlePracticeAnswer(token,null,0,value)),true);
+        assert.equal(api.buildCompleteSubtitleReading(projection,complete,{rawProjection}).text,reference);
+        const originals=new Set([rawProjection.reviewDifferences[1].signature]);
+        const chosen=api.applySubtitleReferencePreference(rawProjection,null,originals);
+        assert.match(api.buildCompleteSubtitleReading(chosen,complete,{rawProjection,originals}).text,/copyeditorial.*scrolls/u);
+        assert.deepEqual([cue.start,cue.end],[437.89,458.7]);
     });
     test('local differences can be practiced without adding unplayed words or equating disputed quantities: '+file,()=>{
         for(const [language,left,from,to,right] of [
@@ -1209,13 +1232,13 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.equal(separated.resolve(cue,{sourceLine:1}).text,ref,'a later trusted anchor can resolve a cached ambiguity');
     });
     test('a new document rejects stale cursor coordinates before the deferred follower resets: ' + file, () => {
-        const start = source.indexOf('    const currentSubtitleProjection = useMemo');
-        const end = source.indexOf('    const currentSubtitleChoices =',start);
+        const start = source.indexOf('    const currentTimedSubtitleProjection = useMemo');
+        const end = source.indexOf('    const currentSubtitleProjection =',start);
         const cue = {text:"Marine Le Pen, the populace right front runner in next year's presidential election, officially launched her campaign."};
         const ref = cue.text.replace('populace','populist');
         const context = {useMemo:fn=>fn(), referenceSubtitleActive:true, subtitleReferenceResolver:resolver(ref), subtitles:[cue],currentIndex:0,
             embeddedKnowledgeText:ref,embeddedKnowledgePlaybackProgressRef:{current:{documentText:'previous document',maxSourceLine:120,anchorState:'anchored',subtitleIndex:0}}};
-        const result = vm.runInNewContext(source.slice(start,end)+'\ncurrentSubtitleProjection',context);
+        const result = vm.runInNewContext(source.slice(start,end)+'\ncurrentTimedSubtitleProjection',context);
         assert.equal(result.text,ref);assert.equal(result.changed,true);
     });
     test('internal missing articles and regular past tense align the supplied train and delegation examples: ' + file, () => {

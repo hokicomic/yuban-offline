@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.386 · reference-punctuation-in-blanks";
+const APP_VERSION = "v5.387 · partial-caption-alternatives";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -6990,7 +6990,7 @@ const getSubtitleReferenceSpanMatch = (words,i,tokens,j,lineTexts,rawText) => {
     // direction. Keep the original caption's typography and its one answer;
     // never turn hell-bent / hellbent into a deletion plus replacement.
     const splitCount=lineTexts && countSubtitleReferenceJoinedWords(tokens,j,word,lineTexts.get(ref.sourceLine) || '');
-    if(splitCount && splitCount<=3)return {rawCount:1,refCount:splitCount,equivalent:true};
+    if(splitCount && splitCount<=3)return {rawCount:1,refCount:splitCount,equivalent:true,compound:true};
     if(expansions(word.key).some(pair=>pair[0]===ref.key && pair[1]===tokens[j+1]?.key) && tokens[j+1]?.sourceLine===ref.sourceLine)
         return {rawCount:1,refCount:2,equivalent:true};
     if(expansions(ref.key).some(pair=>pair[0]===word.key && pair[1]===words[i+1]?.key))
@@ -8542,7 +8542,12 @@ const createSubtitleReferenceResolver = searchIndex => {
             for (const start of starts) {
                 let i = 0, j = start, exact = 0, substitutions = 0, duplicates = 0, omissions = 0, nameCorrections = 0, nameWords = 0, anchoredCorrections = 0;
                 let shortJoinedWord=false;
-                const edits = [], caseEdits = [], consumed = [], phraseReviews=[];
+                const edits = [], caseEdits = [], consumed = [], phraseReviews=[], compoundEdits=[];
+                const recordCompound=(rawCount,refCount)=>{
+                    const start=words[i].start,end=words[i+rawCount-1].end,ref=tokens[j];
+                    const from=raw.slice(start,end),to=lineTexts.get(ref.sourceLine).slice(ref.start,tokens[j+refCount-1].end);
+                    compoundEdits.push({start,end,from,to,text:to,kind:'spelling'});
+                };
                 while (i < words.length && j < tokens.length) {
                     const word = words[i], ref = tokens[j];
                     if (consumed.length && ref.sourceLine - consumed[consumed.length - 1].sourceLine > 4) break;
@@ -8564,7 +8569,11 @@ const createSubtitleReferenceResolver = searchIndex => {
                         }
                     }
                     const span=getSubtitleReferenceSpanMatch(words,i,tokens,j,lineTexts,raw);
-                    if(span?.equivalent){exact+=Math.max(span.rawCount,span.refCount);consumed.push(...tokens.slice(j,j+span.refCount));i+=span.rawCount;j+=span.refCount;continue;}
+                    if(span?.equivalent){
+                        if(span.compound)recordCompound(span.rawCount,span.refCount);
+                        exact+=Math.max(span.rawCount,span.refCount);
+                        consumed.push(...tokens.slice(j,j+span.refCount));i+=span.rawCount;j+=span.refCount;continue;
+                    }
                     if(span && !span.equivalent && span.rawCount!==span.refCount && phraseReviews.length<2) {
                         const last=words[i+span.rawCount-1],refs=tokens.slice(j,j+span.refCount);
                         const refLine=lineTexts.get(ref.sourceLine);
@@ -8582,6 +8591,7 @@ const createSubtitleReferenceResolver = searchIndex => {
                     const joinedCount = countSubtitleReferenceJoinedWords(words, i, ref, raw);
                     if (joinedCount && words.length >= 5) {
                         if(words.length<8)shortJoinedWord=true;
+                        recordCompound(joinedCount,1);
                         exact+=joinedCount;consumed.push(ref);i+=joinedCount;j++;continue;
                     }
                     if (i > 0 && !SUBTITLE_REFERENCE_PROTECTED_WORDS.has(word.key) && !SUBTITLE_REFERENCE_KEEP_REPETITIONS.has(word.key) && !/\d/u.test(word.key) && word.key === words[i - 1].key && consumed.length &&
@@ -8668,7 +8678,7 @@ const createSubtitleReferenceResolver = searchIndex => {
                 }
                 if (sequential && sourceLine >= 0 && (ranges[0].sourceLine < sourceLine - 1 || ranges[0].sourceLine > sourceLine + 48)) continue;
                 ranges.forEach(range => { range.text = lineTexts.get(range.sourceLine).slice(range.start, range.end); });
-                candidates.push({ start, text, edits:autoEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.filter(item=>!['quantity_component','date_format'].includes(item.edit.kind)).length, changed:autoEdits.length>0, trusted:!pendingReviews.length,
+                candidates.push({ start, text, edits:autoEdits, compoundEdits, ranges, cost: substitutions * 2 + duplicates + omissions * 2 + nameCorrections * 3 + phraseReviews.filter(item=>!['quantity_component','date_format'].includes(item.edit.kind)).length, changed:autoEdits.length>0, trusted:!pendingReviews.length,
                     reviewDifferences:pendingReviews.map(item=>({...item,signature:JSON.stringify(['whole_phrase',ranges,item.edit])})),...(pendingReviews.length?{alignmentMethod:shortReview?'short_sentence_review':'phrase_alignment'}:{}) });
             }
             if (!candidates.length) {
@@ -9148,6 +9158,25 @@ const applySubtitleReferencePreference = (projection, accepted, originals) => {
         pendingReviewCount:awaitingChoice.length,provisionalReviewCount:preferred.length,provisionalReviewSignatures:preferred.map(item=>item.signature),
         originalReviewCount:pending.length-awaitingChoice.length};
 };
+// A matched part of a source sentence can have its own word corrections.
+// Offer these as choices without putting the rest of that sentence into the exercise.
+const reviewPartialSubtitleDifferences = (projection, reference) => {
+    if(!projection?.aligned || !reference || reference.fullyCovered)return projection;
+    const {raw}=projection;
+    const substitutions=projection.edits.filter(edit=>edit.kind==='spelling' &&
+        /\p{L}/u.test(edit.from) && /\p{L}/u.test(edit.to) && !/\p{N}/u.test(edit.from+edit.to));
+    const compounds=projection.compoundEdits || [];
+    if(!substitutions.length && !compounds.length)return projection;
+    const reviewDifferences=[...(projection.reviewDifferences || []),...[...substitutions,...compounds].map(edit=>({
+        side:'difference',text:`${edit.from} → ${edit.to}`,edit,
+        signature:JSON.stringify(['partial-caption',projection.ranges,edit])
+    }))].sort((a,b)=>a.edit.start-b.edit.start);
+    const edits=projection.edits.filter(edit=>!substitutions.includes(edit));
+    let text=raw;
+    for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))
+        text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
+    return {...projection,text,edits,changed:text!==raw,trusted:false,reviewDifferences};
+};
 const buildCompleteSubtitleReading = (projection, reference, {originals,accepted,rawProjection=projection}={}) => {
     if(!reference)return null;
     const includesWords=text=>/[\p{L}\p{M}\p{N}]/u.test(text);
@@ -9251,7 +9280,7 @@ const buildSubtitlePracticeProjection = (projection, {reference,originals,rawPro
         for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))
             text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
     const formatting=restoreSubtitlePracticePunctuation(raw,text,edits,
-        partial ? null : reference?.text || projection.referenceText);
+        partial ? (edits.length ? projection.referenceText : null) : reference?.text || projection.referenceText);
     if(!formatting && existing)return projection;
     if(!formatting && !edits.length)return null;
     if(formatting)text=formatting.text;
@@ -23080,7 +23109,7 @@ ${userQ}`;
         const decisions=reviewSession ? savedReferenceDecisions : transientReferenceDecisionsRef.current.get(cue);
         return getReferenceDecisionChoices(decisions,key,projection);
     };
-    const currentSubtitleProjection = useMemo(() => {
+    const currentTimedSubtitleProjection = useMemo(() => {
         if (!referenceSubtitleActive) return null;
         const progress = embeddedKnowledgePlaybackProgressRef.current;
         // Text changes before the deferred document follower resets its cursor.
@@ -23094,6 +23123,9 @@ ${userQ}`;
         });
     }, [referenceSubtitleActive, subtitleReferenceResolver, subtitles, currentIndex, embeddedKnowledgeText,
         embeddedKnowledgePlaybackProgressRef.current.maxSourceLine, embeddedKnowledgePlaybackProgressRef.current.anchorState, embeddedKnowledgePlaybackProgressRef.current.subtitleIndex]);
+    const currentSubtitleProjection = useMemo(() => useReferenceSentences ?
+        reviewPartialSubtitleDifferences(currentTimedSubtitleProjection,subtitleReferenceResolver.completeReference(currentTimedSubtitleProjection))
+        : currentTimedSubtitleProjection, [useReferenceSentences,subtitleReferenceResolver,currentTimedSubtitleProjection]);
     const currentSubtitleChoices = useMemo(() => readReferenceChoices(currentSubtitleProjection,subtitles[currentIndex]),
         [currentSubtitleProjection,subtitles,currentIndex,referenceDecisionFileKey,reviewSession,savedReferenceDecisions,referenceBoundaryRevision]);
     const currentSubtitlePresentation = useMemo(() =>
