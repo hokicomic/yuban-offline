@@ -963,7 +963,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.385 · shift-space-for-phrases";
+const APP_VERSION = "v5.386 · reference-punctuation-in-blanks";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -10099,6 +10099,48 @@ const buildCompleteSubtitleReading = (projection, reference, {originals,accepted
     const text=prefix+middle+suffix;
     return {...projection,text,changed:text!==projection.raw,edits};
 };
+// Restore verified punctuation around the current answers while keeping
+// each correction's raw offsets and alternate wording intact.
+const restoreSubtitlePracticePunctuation = (raw,text,edits,reference) => {
+    if(!reference || text===reference)return null;
+    const punctuation=/\p{P}/u;
+    const characters=value=>value.replace(/[\p{P}\s]/gu,'');
+    if(characters(text)!==characters(reference) ||
+        !haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(text).key,normalizeSubtitleUnicode(reference).key))return null;
+    const changes=buildSubtitleReferenceDisplayEdits(text,reference).filter(edit=>{
+        const marks=edit.from+edit.text;
+        if(!punctuation.test(marks))return false;
+        // An apostrophe or hyphen between letters belongs to the answer.
+        return !(/^[\s'’ʼ\-‐‑]+$/u.test(marks) &&
+            /\p{L}$/u.test(text.slice(0,edit.start)) && /^\p{L}/u.test(text.slice(edit.end)));
+    });
+    if(!changes.length)return null;
+    let formatted=text;
+    for(const edit of [...changes].reverse())formatted=formatted.slice(0,edit.start)+edit.text+formatted.slice(edit.end);
+    const displayOffset=point=>{
+        let shift=0;
+        for(const edit of changes){
+            if(point<=edit.start)break;
+            if(point<edit.end)return edit.start+shift+edit.text.length;
+            shift+=edit.text.length-(edit.end-edit.start);
+        }
+        return point+shift;
+    };
+    const result=[];
+    let rawAt=0,displayAt=0,shift=0;
+    const appendGap=(rawEnd,displayEnd)=>{
+        for(const edit of buildSubtitleReferenceDisplayEdits(raw.slice(rawAt,rawEnd),formatted.slice(displayAt,displayEnd)))
+            result.push({...edit,start:rawAt+edit.start,end:rawAt+edit.end});
+    };
+    for(const edit of [...edits].sort((a,b)=>a.start-b.start || a.end-b.end)){
+        const start=displayOffset(edit.start+shift),end=displayOffset(edit.start+shift+edit.text.length);
+        appendGap(edit.start,start);
+        result.push({...edit,text:formatted.slice(start,end)});
+        rawAt=edit.end;displayAt=end;shift+=edit.text.length-(edit.end-edit.start);
+    }
+    appendGap(raw.length,formatted.length);
+    return {text:formatted,edits:result};
+};
 // A review decision controls the saved correction. A verified substitution
 // can still be offered as two answers during the current exercise.
 const buildSubtitlePracticeProjection = (projection, {reference,originals,rawProjection=projection,partial}={}) => {
@@ -10133,12 +10175,18 @@ const buildSubtitlePracticeProjection = (projection, {reference,originals,rawPro
                 /[-‐‑]/u.test(edit.from+edit.to))add(edit);
         }
     }
-    if(!partial && edits.length===projection.edits.length)return projection;
-    if(!edits.length)return null;
-    let text=raw;
-    for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))
-        text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
-    return {...projection,text,edits,changed:text!==raw,referenceTextApplied:false};
+    const existing=!partial && edits.length===projection.edits.length;
+    let text=existing ? projection.text : raw;
+    if(!existing)
+        for(const edit of [...edits].sort((a,b)=>b.start-a.start || b.end-a.end))
+            text=text.slice(0,edit.start)+edit.text+text.slice(edit.end);
+    const formatting=restoreSubtitlePracticePunctuation(raw,text,edits,
+        partial ? null : reference?.text || projection.referenceText);
+    if(!formatting && existing)return projection;
+    if(!formatting && !edits.length)return null;
+    if(formatting)text=formatting.text;
+    return {...projection,text,edits:formatting?.edits || edits,changed:text!==raw,
+        referenceTextApplied:existing && projection.referenceTextApplied};
 };
 const selectSubtitleDisplay = ({cue,projection,reference,reading,completeMode,correctionEnabled,blankMode,choices}) => {
     if(completeMode && !reference)return {text:cue?.text,correction:null};

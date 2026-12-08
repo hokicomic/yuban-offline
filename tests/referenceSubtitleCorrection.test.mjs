@@ -338,6 +338,36 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.match(withoutComplete.text,/manuscript and saw it all covered with scrawls/u);
         assert.deepEqual([cue.start,cue.end],[270.87,280.98]);
     });
+    test('dictation restores dialogue punctuation while preserving each dual answer: '+file,()=>{
+        const raw='Copy editors. She entoned, and I can still hear every crisp consonant and oraton vowel all these years later. I like priests safeguarding their faith.';
+        const ref='“Copy editors,” she intoned, and I can still hear every crisp consonant and orotund vowel, all these years later, “are like priests, safeguarding their faith.”';
+        const cue={text:raw,start:326.54,end:341.68};
+        const engine=resolver(ref),match=engine.resolve(cue);
+        const projection=api.applySubtitleReferencePreference(match);
+        const state={cue,projection,reference:engine.completeReference(projection),completeMode:true,correctionEnabled:true,blankMode:true};
+        const display=api.selectSubtitleDisplay(state);
+        assert.equal(display.text,ref);
+        const tokens=api.buildSubtitlePracticeDualTokens(display.text,'en-US',null,display.correction);
+        assert.match(tokens.filter(token=>token.kind==='literal').map(token=>token.text).join(''),/“.*,”.*“.*\.”/u);
+        assert.deepEqual(Array.from(tokens.filter(token=>token.corrected),token=>Array.from(token.parts[0].accepted)),[
+            ['intoned','entoned'],['orotund','oraton'],['are','I'],
+        ]);
+        assert.equal(api.selectSubtitleDisplay({...state,correctionEnabled:false}).text,raw);
+        assert.deepEqual([cue.start,cue.end],[326.54,341.68]);
+    });
+    test('dictation punctuation respects Unicode quotation and numeric separators: '+file,()=>{
+        for(const [raw,reference,expected] of [
+            ['彼は言いました もう行きます。','彼は言いました。「もう行きます。」','彼は言いました。「もう行きます。」'],
+            ['قال هل نبدأ الآن.','قال «هل نبدأ الآن؟»','قال «هل نبدأ الآن؟»'],
+            ['The temperature was 3.14 degrees.','The temperature was 314 degrees!','The temperature was 3.14 degrees.'],
+        ]){
+            const cue={text:raw};
+            const projection={raw,text:raw,aligned:true,edits:[]};
+            const selection=api.selectSubtitleDisplay({cue,projection,reference:{text:reference,fullyCovered:true},
+                completeMode:true,correctionEnabled:true,blankMode:true});
+            assert.equal(selection.text,expected);
+        }
+    });
     test('local differences can be practiced without adding unplayed words or equating disputed quantities: '+file,()=>{
         for(const [language,left,from,to,right] of [
             ['en-US','She photographed ','the tree','the trees',' and walked home.'],
