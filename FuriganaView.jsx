@@ -1,5 +1,5 @@
 import React, {useState,useEffect,useRef,useMemo} from 'react';
-import {buildFuriganaReadings,originalReadingsForText,projectAlignedRuby,loadJapaneseTokenizer,rubyReadingValid,toHiragana} from './furigana.js';
+import {buildFuriganaReadings,borrowNumericCounterRuby,originalReadingsForText,projectAlignedRuby,loadJapaneseTokenizer,rubyReadingValid,toHiragana} from './furigana.js';
 const rubyKey=text=>{let hash=2166136261;for(const ch of text)hash=Math.imul(hash^ch.codePointAt(0),16777619);return (hash>>>0).toString(16)+':'+text.length;};
 
 // Copy selected base text and preserve line breaks and inline formatting.
@@ -38,8 +38,10 @@ export const copySelectionWithoutRuby = event => {
  event.preventDefault();
 };
 
+const emptyRubyDocument={text:'',annotations:[]};
+
 export const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset=0, referenceRanges=null,renderText=(value)=>value}) => {
- const source=String(text || ''),originalDocument=settings?.document || {text:'',annotations:[]};
+ const source=String(text || ''),originalDocument=settings?.document || emptyRubyDocument;
  const documentData=useMemo(()=>{
   if(!referenceRanges?.length && contextText===null)return originalDocument;
   const context=contextText ?? source,start=contextText===null?0:contextOffset;
@@ -66,8 +68,25 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
  const needsDictionary=Array.from(source.matchAll(/\p{Script=Han}/gu)).some(match=>!originals.some(item=>match.index>=item.start && match.index<item.end));
  useEffect(()=>{
   if(!active || !visible || !needsDictionary)return;
-  let cancelled=false;loadJapaneseTokenizer().then(value=>value.tokenize(contextText ?? source)).then(tokens=>{if(!cancelled){const start=contextText===null?0:contextOffset,end=start+source.length;const projected=tokens.flatMap(token=>{const at=token.word_position-1,last=at+token.surface_form.length;if(token.unresolvedCompound && at<end && last>start){const a=Math.max(start,at),b=Math.min(end,last);return [{...token,surface_form:source.slice(a-start,b-start),word_position:a-start+1}];}return at>=start && last<=end?[{...token,word_position:at-start+1}]:[];});setTokenizer({tokenize:()=>projected});}}).catch(reason=>{if(!cancelled)setError(reason.message);});return ()=>{cancelled=true;};
- },[active,visible,needsDictionary,source,contextText,contextOffset]);
+  let cancelled=false;
+  const context=contextText ?? source,start=contextText===null?0:contextOffset,end=start+source.length;
+  loadJapaneseTokenizer().then(value=>value.tokenize(context)).then(tokens=>{
+   if(cancelled)return;
+   const projected=tokens.flatMap(token=>{
+    const at=token.word_position-1,last=at+token.surface_form.length;
+    if(token.unresolvedCompound && at<end && last>start){
+     const clippedStart=Math.max(start,at),clippedEnd=Math.min(end,last);
+     return [{...token,surface_form:source.slice(clippedStart-start,clippedEnd-start),word_position:clippedStart-start+1}];
+    }
+    return at>=start && last<=end?[{...token,word_position:at-start+1}]:[];
+   });
+   const numericReferenceReadings=borrowNumericCounterRuby(context,originalDocument,tokens)
+    .filter(item=>item.start>=start && item.end<=end)
+    .map(item=>({...item,start:item.start-start,end:item.end-start}));
+   setTokenizer({tokenize:()=>projected,numericReferenceReadings});
+  }).catch(reason=>{if(!cancelled)setError(reason.message);});
+  return ()=>{cancelled=true;};
+ },[active,visible,needsDictionary,source,contextText,contextOffset,originalDocument]);
  useEffect(()=>{
   const changed=event=>{if(event.detail===storageKey)setRevision(n=>n+1);};window.addEventListener('yuban-furigana-changed',changed);return ()=>window.removeEventListener('yuban-furigana-changed',changed);
  },[storageKey]);
@@ -102,7 +121,7 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
    <button type="button" onClick={()=>saveEdit()}>保存</button><button type="button" onClick={()=>saveEdit('')}>恢復來源</button><button type="button" onClick={cancelEdit}>取消</button>
    {error && <span role="status" style={{whiteSpace:'normal',minWidth:80,maxWidth:160}}>{error}</span>}
   </span>
- </span>:<button type="button" data-furigana-reading aria-label={`更正${item.base}讀音`} title={`讀音來源：${item.source==='original'?(item.origin==='same-word'?'原文同詞（其他位置）':'原文對應位置'):item.source==='manual'?'手動更正':'離線字典推測'}；點擊原位編輯`}
+ </span>:<button type="button" data-furigana-reading aria-label={`更正${item.base}讀音`} title={`讀音來源：${item.source==='original'?(item.origin==='same-word'?'原文同詞（其他位置）':item.origin==='counter-context'?'原文相同數量與上下文':'原文對應位置'):item.source==='manual'?'手動更正':'離線字典推測'}；點擊原位編輯`}
   onClick={event=>{event.stopPropagation();edit(item);}} style={{font:'inherit',color:'inherit',lineHeight:'inherit',padding:0,border:0,background:'transparent',cursor:'text'}}>{item.reading || '補讀音'}</button>;
  const nodes=[];let cursor=0;
  for(const item of [...readings,...unknownItems].sort((a,b)=>a.start-b.start)){

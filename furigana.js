@@ -118,6 +118,45 @@ function trimRubyOkurigana(item) {
   base:item.base.slice(lead.length,item.base.length-tail.length),reading:item.reading.slice(prefix.length,item.reading.length-suffix.length)};
 }
 
+// A dictionary miss for a counter can use the publisher's ruby when the
+// complete quantity and its local context identify a unique reference occurrence.
+export function borrowNumericCounterRuby(text,document,tokens) {
+ const counters=tokens.filter(token=>token.unresolvedCompound);
+ if(!counters.length || !document?.text || !document.annotations?.length)return [];
+ const normalizeDigits=value=>value.normalize('NFKC');
+ const quantities=[...document.text.matchAll(/\p{Nd}+/gu)];
+ const context=value=>Array.from(value.matchAll(/[\p{L}\p{M}\p{N}]/gu),([char])=>char.normalize('NFKC'));
+ const leftContext=(value,at)=>context(value.slice(Math.max(0,at-24),at).split(/[\p{Sentence_Terminal}\r\n]/u).at(-1)).reverse().slice(0,8);
+ const rightContext=(value,at)=>context(value.slice(at,at+24).split(/[\p{Sentence_Terminal}\r\n]/u)[0]).slice(0,8);
+ const shared=(a,b)=>{let count=0;while(count<a.length && count<b.length && a[count]===b[count])count++;return count;};
+ return counters.flatMap(token=>{
+  const unit=/^(\p{Nd}+)([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+)$/u.exec(token.surface_form || '');
+  if(!unit)return [];
+  const [,digits,counter]=unit,start=token.word_position-1,end=start+unit[0].length;
+  if(text.slice(start,end)!==unit[0])return [];
+  const left=leftContext(text,start),right=rightContext(text,end);
+  const matches=quantities.flatMap(quantity=>{
+   const at=quantity.index,afterDigits=at+quantity[0].length,stop=afterDigits+counter.length;
+   if(normalizeDigits(quantity[0])!==normalizeDigits(digits) || document.text.slice(afterDigits,stop)!==counter)return [];
+   const before=shared(left,leftContext(document.text,at));
+   const after=shared(right,rightContext(document.text,stop));
+   if(Math.max(before,after)<4 && !(before>=2 && after>=2 && before+after>=6))return [];
+   return [{at,afterDigits,stop}];
+  });
+  if(matches.length!==1)return [];
+  const [{at,afterDigits,stop}]=matches;
+  return document.annotations.flatMap(item=>{
+   const whole=item.start===at && item.end===stop;
+   if(!whole && (item.start<afterDigits || item.end>stop))return [];
+   const from=whole?start:start+digits.length+(item.start-afterDigits);
+   const to=whole?end:from+item.base.length;
+   const base=text.slice(from,to);
+   if(!whole && base!==item.base)return [];
+   return [{...item,start:from,end:to,base,source:'original',origin:'counter-context'}];
+  });
+ });
+}
+
 export function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
  const result=[...originalReadingsForText(text,document)],tokens=tokenizer?tokenizer.tokenize(text):[];
  const overlaps=(a,b)=>a.start<b.end && a.end>b.start;
@@ -150,6 +189,7 @@ export function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
   }
  }
  const add=items=>{for(const item of items.sort((a,b)=>(b.end-b.start)-(a.end-a.start) || a.start-b.start))if(!covered(item))result.push(item);};
+ add(tokenizer?.numericReferenceReadings ?? borrowNumericCounterRuby(text,document,tokens));
  add(borrowed);
  const whole=tokens.filter(t=>validToken(t) && Array.from(t.surface_form).length>1).map(span);
  add(whole.filter(item=>!blocked.some(other=>overlaps(item,other))).map(trimRubyOkurigana));

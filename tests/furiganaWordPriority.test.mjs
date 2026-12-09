@@ -52,6 +52,29 @@ test('dates and counters reuse complete source groups; missing whole readings st
   assert.ok(!result.some(x=>x.start<word.length),word+' must not fabricate a counter reading by concatenating individual entries or proper names');
  }
 });
+test('unresolved numeric counters can borrow publisher ruby through a unique local match',()=>{
+ const text='群馬県前橋で先月17日、人が住んでいるところに熊が2頭 出ました。';
+ const reference='群馬県前橋市で、11月17｜日《にち》、人が住んでいる所に熊が2｜頭《とう》出ました。';
+ const actual=readings(text,reference).filter(item=>item.origin==='counter-context');
+ assert.deepEqual(actual.map(item=>[item.base,item.reading]),[['日','にち'],['頭','とう']]);
+ for(const item of actual)assert.equal(text.slice(item.start,item.end),item.base);
+ const wide=readings(text.replace('17','１７').replace('2','２'),reference).filter(item=>item.origin==='counter-context');
+ assert.deepEqual(wide.map(item=>item.reading),['にち','とう']);
+ assert.ok(!readings(text,reference.replace('17｜日','117｜日').replace('2｜頭','3｜頭')).some(item=>item.origin==='counter-context'));
+ assert.ok(!readings(text,reference+'\n'+reference.replace('《とう》','《がしら》')).some(item=>item.origin==='counter-context'));
+ assert.ok(!readings('犬が2頭います。',reference).some(item=>item.origin==='counter-context'));
+ assert.ok(!readings('犬が2頭。出ました。','熊が2｜頭《とう》。出ました。').some(item=>item.origin==='counter-context'));
+});
+test('a revealed blank can use a counter reading located in the full caption context',()=>{
+ const text='熊が2頭出ました。',doc=api.parseRubyDocument('公園に熊が2｜頭《とう》出ました。');
+ const counter=api.borrowNumericCounterRuby(text,doc,analyze(text).tokenize())[0];
+ assert.equal(counter.base,'頭');
+ const start=text.indexOf('頭');
+ const visible=api.buildFuriganaReadings('頭',{text:'頭',libraryAnnotations:doc.annotations},{
+  tokenize:()=>[],numericReferenceReadings:[{...counter,start:counter.start-start,end:counter.end-start}],
+ });
+ assert.deepEqual(visible.map(item=>[item.base,item.reading]),[['頭','とう']]);
+});
 test('source characters cannot overwrite a conflicting single-character dictionary reading',()=>{
  const result=readings('日が短いです。','26｜日《にち》に来ます。');
  assert.ok(!result.some(x=>x.base==='日'&&x.reading==='にち'));
