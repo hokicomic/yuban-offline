@@ -6,10 +6,18 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 const require=createRequire(import.meta.url);
 const api=await import('data:text/javascript;base64,'+Buffer.from(readFileSync(new URL('../furigana.js',import.meta.url),'utf8')).toString('base64'));
-const enrich=vm.runInNewContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+'\nenrichJapaneseReadingTokens;', {importScripts(){},self:{},URL});
+const {enrich,lookup}=vm.runInNewContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+
+ '\n({enrich:enrichJapaneseReadingTokens,lookup:lookupJapaneseReadings})', {importScripts(){},self:{},URL});
 const dictionary=await new Promise((resolve,reject)=>require('kuromoji').builder({dicPath:fileURLToPath(new URL('../assets/kuromoji/dict/',import.meta.url))}).build((e,t)=>e?reject(e):resolve(t)));
 const analyze=text=>{const tokens=enrich(text,dictionary);return {tokenize:()=>tokens};};
 const readings=(text,raw='',overrides={})=>api.buildFuriganaReadings(text,api.parseRubyDocument(raw),analyze(text),overrides);
+test('the offline trie returns exact dictionary readings including one-kanji entries',()=>{
+ const values=Array.from(lookup('日',dictionary));
+ assert.ok(values.includes('ニチ'));
+ assert.ok(values.includes('ヒ'));
+ assert.equal(new Set(values).size,values.length);
+ assert.deepEqual(Array.from(lookup('日🐻',dictionary)),[]);
+});
 test('今日 receives its full contextual dictionary reading instead of imported 今 and 日 ruby',()=>{
  const doc=api.parseRubyDocument('｜今《いま》もテントです。26｜日《にち》になりました。');
  assert.equal(api.originalReadingsForText('今日で3か月になりました。',doc).length,0);

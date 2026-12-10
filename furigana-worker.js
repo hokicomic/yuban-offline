@@ -64,12 +64,22 @@ const enrichJapaneseReadingTokens=(text,analyzer)=>{
  }
  return [...tokens,...additions,...findSpacedInflections(text,analyzer),...unresolved];
 };
+const lookupJapaneseReadings=(surface,analyzer)=>{
+ const entry=analyzer.viterbi_builder.trie.lookup(surface.normalize('NFC'));
+ const readings=new Set();
+ for(const id of analyzer.token_info_dictionary.target_map[entry] || []){
+  const reading=analyzer.token_info_dictionary.getFeatures(id).split(',')[8];
+  if(reading && reading!=='*')readings.add(reading);
+ }
+ return [...readings];
+};
 self.onmessage=async event=>{
- const {id,text}=event.data;
+ const {id,text,lookup}=event.data;
  try {
   if(!loading)loading=new Promise((resolve,reject)=>kuromoji.builder({dicPath:new URL('./assets/kuromoji/dict/',self.location.href).pathname}).build((error,value)=>error?reject(error):resolve(value)));
   tokenizer=await loading;
   if(text===null){postMessage({id,ready:true});return;}
+  if(lookup){postMessage({id,readings:lookupJapaneseReadings(text,tokenizer)});return;}
   if(!cache.has(text)){
    const tokens=enrichJapaneseReadingTokens(text,tokenizer);
    if(cache.size>=256)cache.delete(cache.keys().next().value);cache.set(text,tokens);

@@ -93,7 +93,16 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
  const [overrides,storageError]=useMemo(()=>{try{return [JSON.parse(localStorage.getItem(storageKey)||'{}'),''];}catch(_){return [{},'讀音更正暫存不可用'];}},[storageKey,revision]);
  const localOverrides=useMemo(()=>documentOffset===null?overrides:Object.fromEntries(Object.entries(overrides).map(([key,value])=>{const colon=key.indexOf(':');return [(Number(key.slice(0,colon))-documentOffset)+key.slice(colon),value];})),[overrides,documentOffset]);
  const readings=useMemo(()=>buildFuriganaReadings(source,documentData,tokenizer,localOverrides),[source,documentData,tokenizer,localOverrides]);
- const edit=item=>{editingRef.current=item;composingEdit.current=false;setEditing(item);setEditValue(item.reading || '');};
+ const [dictionaryCandidates,setDictionaryCandidates]=useState(null);
+ useEffect(()=>{
+  if(!editing)return;
+  let cancelled=false;
+  loadJapaneseTokenizer().then(dictionary=>dictionary.lookupReadings(editing.base))
+   .then(readings=>{if(!cancelled)setDictionaryCandidates({item:editing,readings});})
+   .catch(()=>{if(!cancelled)setDictionaryCandidates({item:editing,error:true});});
+  return ()=>{cancelled=true;};
+ },[editing]);
+ const edit=item=>{setDictionaryCandidates(null);editingRef.current=item;composingEdit.current=false;setEditing(item);setEditValue(item.reading || '');};
  const cancelEdit=()=>{editingRef.current=null;setEditing(null);setError('');};
  const saveEdit=(value=editValue)=>{
   const item=editingRef.current;if(!item)return;
@@ -117,7 +126,15 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
    onChange={event=>setEditValue(event.target.value)} onCompositionStart={()=>{composingEdit.current=true;}} onCompositionEnd={()=>{composingEdit.current=false;}}
    onBlur={event=>{if(!composingEdit.current && !event.currentTarget.parentElement?.contains(event.relatedTarget))saveEdit(event.currentTarget.value);}}
    style={{font:'inherit',lineHeight:1.15,width:`${Math.max(3,Array.from(editValue).length+1)}em`,maxWidth:'70vw',padding:'0 0.15em',border:'1px solid #60a5fa',borderRadius:3,background:'#eff6ff',color:'#0f172a'}}/>
-  <span role="group" aria-label="讀音編輯操作" style={{position:'absolute',top:'100%',left:editorSide==='left'?0:undefined,right:editorSide==='right'?0:undefined,display:'flex',gap:6,maxWidth:'calc(100vw - 24px)',padding:4,whiteSpace:'nowrap',fontSize:12,lineHeight:1.3,background:'white',border:'1px solid #93c5fd',borderRadius:4,zIndex:90,boxShadow:'0 2px 5px #0002'}} onPointerDown={event=>event.preventDefault()}>
+  <span role="group" aria-label="讀音編輯操作" style={{position:'absolute',top:'100%',left:editorSide==='left'?0:undefined,right:editorSide==='right'?0:undefined,display:'flex',flexWrap:'wrap',gap:6,width:'max-content',maxWidth:'min(20rem, calc(100vw - 24px))',padding:4,whiteSpace:'nowrap',fontSize:12,lineHeight:1.3,background:'white',border:'1px solid #93c5fd',borderRadius:4,zIndex:90,boxShadow:'0 2px 5px #0002'}} onPointerDown={event=>event.preventDefault()}>
+   <span role="group" aria-label="離線字典候選" style={{display:'flex',flexWrap:'wrap',gap:6,whiteSpace:'normal',maxHeight:'30vh',overflowY:'auto',flexBasis:'100%'}}>
+    {dictionaryCandidates?.item!==editing ? <span role="status">查詢讀音中…</span> :
+     dictionaryCandidates.error ? <span role="status">離線字典暫時無法使用，可自行輸入</span> :
+     !dictionaryCandidates.readings.length ? <span role="status">字典未收錄，可自行輸入</span> :
+     dictionaryCandidates.readings.map(reading=><button type="button" key={reading} lang="ja"
+      aria-label={`採用讀音 ${reading}`} style={{border:'1px solid #93c5fd',borderRadius:3,padding:'0.15em 0.5em',background:'#eff6ff'}}
+      onClick={()=>saveEdit(reading)}>{reading}</button>)}
+   </span>
    <button type="button" onClick={()=>saveEdit()}>保存</button><button type="button" onClick={()=>saveEdit('')}>恢復來源</button><button type="button" onClick={cancelEdit}>取消</button>
    {error && <span role="status" style={{whiteSpace:'normal',minWidth:80,maxWidth:160}}>{error}</span>}
   </span>

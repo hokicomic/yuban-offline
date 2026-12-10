@@ -14,7 +14,15 @@ function harness({hidden=false}={}){
   useState:initial=>{const i=cursor++;if(!(i in slots))slots[i]=typeof initial==='function'?initial():initial;return [slots[i],value=>{const next=typeof value==='function'?value(slots[i]):value;if(!Object.is(next,slots[i])){slots[i]=next;dirty=true;}}]},
   useEffect:(fn,deps)=>memo(()=>{effects.push(fn)},deps)};
  const module={exports:{}};
- new Function('require','module','exports','localStorage','window',compiled.outputFiles[0].text)(name=>name==='react'?react:require(name),module,module.exports,{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)},bus);
+ class DictionaryWorker {
+  postMessage({id,text,lookup}){
+   const readings=text==='日本人'?['ニホンジン','にほんじん','ニッポンジン','*']:[];
+   queueMicrotask(()=>this.onmessage({data:lookup?{id,readings}:{id,tokens:[]}}));
+  }
+ }
+ new Function('require','module','exports','localStorage','window','Worker','location','document',compiled.outputFiles[0].text)(
+  name=>name==='react'?react:require(name),module,module.exports,{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)},bus,
+  DictionaryWorker,{protocol:'file:'},{baseURI:'file:///yuban/index.html'});
  const text='日本人',props={text,hidden,settings:{enabled:true,document:{text,annotations:[{start:0,end:3,base:text,reading:'にっぽんじん',source:'original'}]}}};
  let tree;
  const render=()=>{for(let n=0;n<8;n++){cursor=0;dirty=false;tree=module.exports.FuriganaView(props);for(const fn of effects.splice(0))fn();if(!dirty)break;}return tree;};
@@ -41,6 +49,18 @@ test('invalid reading stays editable; valid blur saves; toolbar Enter does not s
 });
 test('blank readings remain hidden until clicked and can be edited at the same hint position',()=>{
  const h=harness({hidden:true});assert.equal(h.find(n=>n.props?.['data-furigana-reading']!==undefined),undefined);h.click(h.find(n=>n.props?.['data-furigana-reveal']!==undefined));h.open();assert.ok(h.input());h.change('ニホンジン');h.key('Enter');assert.match([...h.storage.values()][0],/にほんじん/);
+});
+test('dictionary candidates can be selected and manual input stays available',async()=>{
+ const h=harness();h.open();assert.ok(h.input());
+ assert.ok(h.find(n=>n.props.children.includes('查詢讀音中…')));
+ await new Promise(resolve=>setImmediate(resolve));h.render();
+ assert.ok(h.input());
+ assert.ok(h.find(n=>n.props['aria-label']==='採用讀音 にっぽんじん'));
+ const candidate=h.find(n=>n.props['aria-label']==='採用讀音 にほんじん');
+ assert.ok(candidate);h.click(candidate);
+ assert.equal(h.input(),undefined);assert.match([...h.storage.values()][0],/にほんじん/);
+ h.open();h.change('にほんのひと');h.key('Enter');
+ assert.match([...h.storage.values()][0],/にほんのひと/);
 });
 test('copy omits annotation and hint nodes while preserving base text and line breaks',()=>{
  const module={exports:{}};
