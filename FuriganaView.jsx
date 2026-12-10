@@ -39,6 +39,69 @@ export const copySelectionWithoutRuby = event => {
 };
 
 const emptyRubyDocument={text:'',annotations:[]};
+const rubySessionOverrides=new Map();
+const rubyPendingWrites=new Map();
+const rubyStorageEvent='yuban-furigana-changed';
+
+const readLocalRubyOverrides=key=>{
+ try{return JSON.parse(localStorage.getItem(key) || '{}') || {};}
+ catch(_){return {};}
+};
+
+const accessRubyBackup=(key,update)=>new Promise((resolve,reject)=>{
+ const request=indexedDB.open('yuban-furigana-overrides',1);
+ request.onupgradeneeded=()=>request.result.createObjectStore('overrides');
+ request.onerror=()=>reject(request.error);
+ request.onblocked=()=>reject(Error('Furigana storage unavailable'));
+ request.onsuccess=()=>{
+  const db=request.result;
+  let tx;
+  try {tx=db.transaction('overrides',update?'readwrite':'readonly');}
+  catch(error){db.close();reject(error);return;}
+  const store=tx.objectStore('overrides'),read=store.get(key);
+  let result;
+  read.onsuccess=()=>{
+   result=update?update(read.result):read.result;
+   if(update)store.put(result,key);
+  };
+  tx.oncomplete=()=>{db.close();resolve(result);};
+  tx.onabort=()=>{db.close();reject(tx.error);};
+ };
+});
+
+const updateRubyOverride=(overrides,key,value)=>{
+ const next={...overrides};
+ if(value)next[key]=value;
+ else delete next[key];
+ return next;
+};
+const notifyRubyOverride=key=>{
+ try {window.dispatchEvent(new CustomEvent(rubyStorageEvent,{detail:key}));}
+ catch(_){/* Storage and the active view do not depend on notification. */}
+};
+const persistRubyOverride=(key,position,value)=>{
+ const writeLocal=()=>{
+  const next=updateRubyOverride(readLocalRubyOverrides(key),position,value);
+  localStorage.setItem(key,JSON.stringify(next));
+  return next;
+ };
+ if(typeof indexedDB==='undefined')return writeLocal();
+ const previous=rubyPendingWrites.get(key);
+ const task=(previous || Promise.resolve()).catch(()=>{}).then(async()=>{
+  let backup;
+  try {backup=await accessRubyBackup(key);}
+  catch(_){return writeLocal();}
+  if(backup===undefined){
+   try{return writeLocal();}
+   catch(_){/* Fall back to IndexedDB when this origin cannot write localStorage. */}
+  }
+  return accessRubyBackup(key,persisted=>updateRubyOverride(persisted ?? readLocalRubyOverrides(key),position,value));
+ });
+ rubyPendingWrites.set(key,task);
+ const finish=()=>{if(rubyPendingWrites.get(key)===task)rubyPendingWrites.delete(key);};
+ task.then(finish,finish);
+ return task;
+};
 
 export const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset=0, referenceRanges=null,renderText=(value)=>value}) => {
  const source=String(text || ''),originalDocument=settings?.document || emptyRubyDocument;
@@ -51,7 +114,7 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
     .map(item=>({...item,start:item.start-start,end:item.end-start}))};
  },[originalDocument,source,contextText,contextOffset,referenceRanges]);
  const enabled=Boolean(settings?.enabled),host=useRef(null),editingRef=useRef(null),composingEdit=useRef(false);
- const [revealed,setRevealed]=useState(false),[visible,setVisible]=useState(false),[tokenizer,setTokenizer]=useState(null),[error,setError]=useState(''),[revision,setRevision]=useState(0),[editing,setEditing]=useState(null),[editValue,setEditValue]=useState(''),[editorSide,setEditorSide]=useState('left');
+ const [revealed,setRevealed]=useState(false),[visible,setVisible]=useState(false),[tokenizer,setTokenizer]=useState(null),[error,setError]=useState(''),[revision,setRevision]=useState(0),[saveNotice,setSaveNotice]=useState(null),[editing,setEditing]=useState(null),[editValue,setEditValue]=useState(''),[editorSide,setEditorSide]=useState('left');
  const context=contextText ?? source,documentAt=originalDocument.text.indexOf(context);
  const documentOffset=context && documentAt>=0 && originalDocument.text.indexOf(context,documentAt+1)<0?documentAt+contextOffset:null;
  const storageKey='yuban-furigana:'+rubyKey(originalDocument.text)+':'+(documentOffset!==null?'document':rubyKey(context)+':'+contextOffset+':'+rubyKey(source));
@@ -88,9 +151,20 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
   return ()=>{cancelled=true;};
  },[active,visible,needsDictionary,source,contextText,contextOffset,originalDocument]);
  useEffect(()=>{
-  const changed=event=>{if(event.detail===storageKey)setRevision(n=>n+1);};window.addEventListener('yuban-furigana-changed',changed);return ()=>window.removeEventListener('yuban-furigana-changed',changed);
+  const changed=event=>{if(event.detail===storageKey)setRevision(n=>n+1);};window.addEventListener(rubyStorageEvent,changed);return ()=>window.removeEventListener(rubyStorageEvent,changed);
  },[storageKey]);
- const [overrides,storageError]=useMemo(()=>{try{return [JSON.parse(localStorage.getItem(storageKey)||'{}'),''];}catch(_){return [{},'讀音更正暫存不可用'];}},[storageKey,revision]);
+ useEffect(()=>{
+  if(!active || typeof indexedDB==='undefined' || rubySessionOverrides.has(storageKey))return;
+  let cancelled=false;
+  accessRubyBackup(storageKey).then(value=>{
+   if(!cancelled && value!==undefined && !rubySessionOverrides.has(storageKey)){
+    rubySessionOverrides.set(storageKey,value);
+    setRevision(n=>n+1);
+   }
+  }).catch(()=>{});
+  return ()=>{cancelled=true;};
+ },[active,storageKey]);
+ const overrides=useMemo(()=>rubySessionOverrides.get(storageKey) ?? readLocalRubyOverrides(storageKey),[storageKey,revision]);
  const localOverrides=useMemo(()=>documentOffset===null?overrides:Object.fromEntries(Object.entries(overrides).map(([key,value])=>{const colon=key.indexOf(':');return [(Number(key.slice(0,colon))-documentOffset)+key.slice(colon),value];})),[overrides,documentOffset]);
  const readings=useMemo(()=>buildFuriganaReadings(source,documentData,tokenizer,localOverrides),[source,documentData,tokenizer,localOverrides]);
  const [dictionaryCandidates,setDictionaryCandidates]=useState(null);
@@ -106,12 +180,28 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
  const cancelEdit=()=>{editingRef.current=null;setEditing(null);setError('');};
  const saveEdit=(value=editValue)=>{
   const item=editingRef.current;if(!item)return;
-  const next={...overrides},key=(item.start+(documentOffset ?? 0))+':'+item.base;
-  if(!value.trim())delete next[key];
-  else if(!rubyReadingValid(value)){setError('請輸入平假名或片假名讀音');return;}
-  else next[key]=toHiragana(value.trim());
-  try{localStorage.setItem(storageKey,JSON.stringify(next));window.dispatchEvent(new CustomEvent('yuban-furigana-changed',{detail:storageKey}));setError('');editingRef.current=null;setEditing(null);}
-  catch(_){setError('更正未保存，請確認瀏覽器可使用本機儲存');}
+  if(value.trim() && !rubyReadingValid(value)){setError('請輸入平假名或片假名讀音');return;}
+  const position=(item.start+(documentOffset ?? 0))+':'+item.base;
+  const reading=toHiragana(value.trim());
+  const next=updateRubyOverride(rubySessionOverrides.get(storageKey) ?? overrides,position,reading);
+  rubySessionOverrides.set(storageKey,next);
+  editingRef.current=null;
+  setEditing(null);
+  setError('');
+  setSaveNotice(null);
+  setRevision(n=>n+1);
+  const warn=()=>{
+   if(rubySessionOverrides.get(storageKey)===next)setSaveNotice({key:storageKey,text:'讀音已套用至本次工作階段，瀏覽器無法永久保存。'});
+  };
+  try {
+   Promise.resolve(persistRubyOverride(storageKey,position,reading)).then(persisted=>{
+    if(rubySessionOverrides.get(storageKey)!==next)return;
+    rubySessionOverrides.set(storageKey,persisted);
+    notifyRubyOverride(storageKey);
+   },warn);
+  } catch(_){warn();}
+  // A notification failure must not affect the edited view or persistence.
+  notifyRubyOverride(storageKey);
  };
  if(!/\p{Script=Han}/u.test(source))return hidden?null:renderText(source,0);
  if(!active)return hidden?<button type="button" data-furigana-reveal data-furigana-copy-ignore onPointerDown={event=>event.preventDefault()} onClick={event=>{event.stopPropagation();setRevealed(revealKey);}} aria-label="點擊顯示本格讀音" className="text-slate-500" style={{fontSize:'0.45em',lineHeight:1}}>讀音</button>:source;
@@ -149,7 +239,7 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
  return <span ref={host} data-furigana-view data-furigana-copy-ignore={hidden || undefined} style={{lineHeight:1.9}}>
   {hidden?<span style={{fontSize:'0.55em',fontWeight:400}}>{readings.length?readings.map(item=><React.Fragment key={item.start}>{readingControl(item)}{' '}</React.Fragment>):unknownItems.length?readingControl(unknownItems[0]):tokenizer?'讀音未收錄':'讀音載入中…'}</span>:nodes}
   {error && !editing && <span role="status" style={{fontSize:'0.5em'}}>{error}</span>}
-  {storageError && <span role="status" style={{fontSize:'0.5em'}}>{storageError}</span>}
+  {saveNotice?.key===storageKey && <span role="status" style={{fontSize:'0.5em'}}>{saveNotice.text}</span>}
   {hidden && <button type="button" aria-label="隱藏本格讀音" onClick={event=>{event.stopPropagation();cancelEdit();setRevealed(false);}} style={{fontSize:'0.4em'}}>隱藏</button>}
  </span>;
 };

@@ -5,8 +5,9 @@ import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const compiled=await build({entryPoints:[fileURLToPath(new URL('../FuriganaView.jsx',import.meta.url))],bundle:true,write:false,format:'cjs',platform:'node',packages:'external'});
-function harness({hidden=false}={}){
- const slots=[],effects=[],storage=new Map(),bus=new EventTarget();bus.innerWidth=390;
+function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexedDB,notificationFails=false}={}){
+ const slots=[],effects=[],bus=new EventTarget();bus.innerWidth=390;
+ if(notificationFails)bus.dispatchEvent=()=>{throw Error("Notification failed");};
  let cursor=0,dirty=false;
  const memo=(fn,deps)=>{const i=cursor++,old=slots[i];if(!old || deps.some((v,j)=>!Object.is(v,old.deps[j]))){slots[i]={value:fn(),deps};}return slots[i].value;};
  const react={Fragment:Symbol('fragment'),createElement:(type,props,...children)=>({type,props:{...props,children:children.flat(Infinity)}}),
@@ -20,9 +21,9 @@ function harness({hidden=false}={}){
    queueMicrotask(()=>this.onmessage({data:lookup?{id,readings}:{id,tokens:[]}}));
   }
  }
- new Function('require','module','exports','localStorage','window','Worker','location','document',compiled.outputFiles[0].text)(
-  name=>name==='react'?react:require(name),module,module.exports,{getItem:key=>storage.get(key),setItem:(key,value)=>storage.set(key,value)},bus,
-  DictionaryWorker,{protocol:'file:'},{baseURI:'file:///yuban/index.html'});
+ new Function('require','module','exports','localStorage','window','Worker','location','document','indexedDB',compiled.outputFiles[0].text)(
+  name=>name==='react'?react:require(name),module,module.exports,{getItem:key=>storage.get(key),setItem:(key,value)=>{if(blockLocalStorage)throw new DOMException('Storage full','QuotaExceededError');storage.set(key,value);}},bus,
+  DictionaryWorker,{protocol:'file:'},{baseURI:'file:///yuban/index.html'},indexedDB);
  const text='日本人',props={text,hidden,settings:{enabled:true,document:{text,annotations:[{start:0,end:3,base:text,reading:'にっぽんじん',source:'original'}]}}};
  let tree;
  const render=()=>{for(let n=0;n<8;n++){cursor=0;dirty=false;tree=module.exports.FuriganaView(props);for(const fn of effects.splice(0))fn();if(!dirty)break;}return tree;};
@@ -61,6 +62,43 @@ test('dictionary candidates can be selected and manual input stays available',as
  assert.equal(h.input(),undefined);assert.match([...h.storage.values()][0],/にほんじん/);
  h.open();h.change('にほんのひと');h.key('Enter');
  assert.match([...h.storage.values()][0],/にほんのひと/);
+});
+test('one-click readings survive a full localStorage and are restored from IndexedDB after reopening',async()=>{
+ const records=new Map(),indexedDB={open(){
+  const request={};
+  queueMicrotask(()=>{
+   request.result={close(){},transaction(){
+    const tx={objectStore:()=>({
+     get(key){const read={};queueMicrotask(()=>{read.result=records.get(key);read.onsuccess();tx.oncomplete();});return read;},
+     put(value,key){records.set(key,structuredClone(value));},
+    })};
+    return tx;
+   }};
+   request.onsuccess();
+  });
+  return request;
+ }};
+ const h=harness({blockLocalStorage:true,indexedDB});h.open();
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ await flush();h.render();
+ h.click(h.find(n=>n.props['aria-label']==='採用讀音 にほんじん'));
+ assert.equal(h.input(),undefined);
+ assert.ok(h.find(n=>n.props['data-furigana-source']==='manual'));
+ await flush();h.render();
+ assert.match(JSON.stringify([...records.values()]),/にほんじん/);
+ h.open();await flush();h.render();h.click(h.find(n=>n.props['aria-label']==='採用讀音 にっぽんじん'));
+ assert.equal(h.input(),undefined);
+ await flush();
+ assert.match(JSON.stringify([...records.values()]),/にっぽんじん/);
+ const reopened=harness({blockLocalStorage:true,indexedDB});await flush();reopened.render();
+ assert.equal(reopened.find(n=>n.props['data-furigana-reading']!==undefined).props.children[0],'にっぽんじん');
+});
+test('dispatch failures cannot prevent applying a reading and blocked storage reports the session-only result',()=>{
+ const h=harness({notificationFails:true});h.open();h.change('にほんじん');h.key('Enter');
+ assert.equal(h.input(),undefined);assert.match([...h.storage.values()][0],/にほんじん/);
+ const blocked=harness({blockLocalStorage:true});blocked.open();blocked.change('にほんじん');blocked.key('Enter');
+ assert.equal(blocked.input(),undefined);
+ assert.ok(blocked.find(n=>n.props?.children.includes('讀音已套用至本次工作階段，瀏覽器無法永久保存。')));
 });
 test('copy omits annotation and hint nodes while preserving base text and line breaks',()=>{
  const module={exports:{}};

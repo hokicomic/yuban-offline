@@ -476,6 +476,45 @@ function trimRubyOkurigana(item) {
   base:item.base.slice(lead.length,item.base.length-tail.length),reading:item.reading.slice(prefix.length,item.reading.length-suffix.length)};
 }
 
+// A dictionary miss for a counter can use the publisher's ruby when the
+// complete quantity and its local context identify a unique reference occurrence.
+function borrowNumericCounterRuby(text,document,tokens) {
+ const counters=tokens.filter(token=>token.unresolvedCompound);
+ if(!counters.length || !document?.text || !document.annotations?.length)return [];
+ const normalizeDigits=value=>value.normalize('NFKC');
+ const quantities=[...document.text.matchAll(/\p{Nd}+/gu)];
+ const context=value=>Array.from(value.matchAll(/[\p{L}\p{M}\p{N}]/gu),([char])=>char.normalize('NFKC'));
+ const leftContext=(value,at)=>context(value.slice(Math.max(0,at-24),at).split(/[\p{Sentence_Terminal}\r\n]/u).at(-1)).reverse().slice(0,8);
+ const rightContext=(value,at)=>context(value.slice(at,at+24).split(/[\p{Sentence_Terminal}\r\n]/u)[0]).slice(0,8);
+ const shared=(a,b)=>{let count=0;while(count<a.length && count<b.length && a[count]===b[count])count++;return count;};
+ return counters.flatMap(token=>{
+  const unit=/^(\p{Nd}+)([\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]+)$/u.exec(token.surface_form || '');
+  if(!unit)return [];
+  const [,digits,counter]=unit,start=token.word_position-1,end=start+unit[0].length;
+  if(text.slice(start,end)!==unit[0])return [];
+  const left=leftContext(text,start),right=rightContext(text,end);
+  const matches=quantities.flatMap(quantity=>{
+   const at=quantity.index,afterDigits=at+quantity[0].length,stop=afterDigits+counter.length;
+   if(normalizeDigits(quantity[0])!==normalizeDigits(digits) || document.text.slice(afterDigits,stop)!==counter)return [];
+   const before=shared(left,leftContext(document.text,at));
+   const after=shared(right,rightContext(document.text,stop));
+   if(Math.max(before,after)<4 && !(before>=2 && after>=2 && before+after>=6))return [];
+   return [{at,afterDigits,stop}];
+  });
+  if(matches.length!==1)return [];
+  const [{at,afterDigits,stop}]=matches;
+  return document.annotations.flatMap(item=>{
+   const whole=item.start===at && item.end===stop;
+   if(!whole && (item.start<afterDigits || item.end>stop))return [];
+   const from=whole?start:start+digits.length+(item.start-afterDigits);
+   const to=whole?end:from+item.base.length;
+   const base=text.slice(from,to);
+   if(!whole && base!==item.base)return [];
+   return [{...item,start:from,end:to,base,source:'original',origin:'counter-context'}];
+  });
+ });
+}
+
 function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
  const result=[...originalReadingsForText(text,document)],tokens=tokenizer?tokenizer.tokenize(text):[];
  const overlaps=(a,b)=>a.start<b.end && a.end>b.start;
@@ -508,6 +547,7 @@ function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
   }
  }
  const add=items=>{for(const item of items.sort((a,b)=>(b.end-b.start)-(a.end-a.start) || a.start-b.start))if(!covered(item))result.push(item);};
+ add(tokenizer?.numericReferenceReadings ?? borrowNumericCounterRuby(text,document,tokens));
  add(borrowed);
  const whole=tokens.filter(t=>validToken(t) && Array.from(t.surface_form).length>1).map(span);
  add(whole.filter(item=>!blocked.some(other=>overlaps(item,other))).map(trimRubyOkurigana));
@@ -538,16 +578,19 @@ function loadJapaneseTokenizer() {
   if(location.protocol!=='file:' && navigator.serviceWorker) {
    try {const registration=await navigator.serviceWorker.register('./furigana-sw.js');await new Promise(resolve=>{if(registration.active)return resolve();const timer=setTimeout(resolve,10000);const worker=registration.installing || registration.waiting;if(!worker){clearTimeout(timer);return resolve();}worker.addEventListener('statechange',()=>{if(worker.state==='activated' || worker.state==='redundant'){clearTimeout(timer);resolve();}});});}catch(_){}
   }
-  const worker=new Worker(new URL('./furigana-worker.js?v=okurigana-3',document.baseURI).href);
+  const worker=new Worker(new URL('./furigana-worker.js?v=reading-candidates-1',document.baseURI).href);
   let nextId=0;const pending=new Map();
   const fail=error=>{for(const task of pending.values()){clearTimeout(task.timer);task.reject(error);}pending.clear();worker.terminate();tokenizerPromise=null;};
   worker.onerror=()=>fail(Error('離線字典工作程序載入失敗；原文讀音仍可使用'));
-  worker.onmessage=event=>{const task=pending.get(event.data.id);if(!task)return;pending.delete(event.data.id);clearTimeout(task.timer);event.data.error?task.reject(Error(event.data.error)):task.resolve(event.data.tokens);};
-  const request=text=>new Promise((resolve,reject)=>{
+  worker.onmessage=event=>{const task=pending.get(event.data.id);if(!task)return;pending.delete(event.data.id);clearTimeout(task.timer);event.data.error?task.reject(Error(event.data.error)):task.resolve(event.data.readings ?? event.data.tokens);};
+  const request=(text,lookup=false)=>new Promise((resolve,reject)=>{
    const id=++nextId,timer=setTimeout(()=>fail(Error('離線字典載入逾時，可稍後再試')),90000);
-   pending.set(id,{resolve,reject,timer});worker.postMessage({id,text});
+   pending.set(id,{resolve,reject,timer});worker.postMessage({id,text,lookup});
   });
-  await request(null);return {tokenize:request};
+  await request(null);return {
+   tokenize:text=>request(text),
+   lookupReadings:async surface=>[...new Set((await request(surface,true)).map(toHiragana).filter(rubyReadingValid))],
+  };
  })().catch(error=>{tokenizerPromise=null;throw error;});return tokenizerPromise;
 }
 
@@ -589,8 +632,73 @@ const copySelectionWithoutRuby = event => {
  event.preventDefault();
 };
 
+const emptyRubyDocument={text:'',annotations:[]};
+const rubySessionOverrides=new Map();
+const rubyPendingWrites=new Map();
+const rubyStorageEvent='yuban-furigana-changed';
+
+const readLocalRubyOverrides=key=>{
+ try{return JSON.parse(localStorage.getItem(key) || '{}') || {};}
+ catch(_){return {};}
+};
+
+const accessRubyBackup=(key,update)=>new Promise((resolve,reject)=>{
+ const request=indexedDB.open('yuban-furigana-overrides',1);
+ request.onupgradeneeded=()=>request.result.createObjectStore('overrides');
+ request.onerror=()=>reject(request.error);
+ request.onblocked=()=>reject(Error('Furigana storage unavailable'));
+ request.onsuccess=()=>{
+  const db=request.result;
+  let tx;
+  try {tx=db.transaction('overrides',update?'readwrite':'readonly');}
+  catch(error){db.close();reject(error);return;}
+  const store=tx.objectStore('overrides'),read=store.get(key);
+  let result;
+  read.onsuccess=()=>{
+   result=update?update(read.result):read.result;
+   if(update)store.put(result,key);
+  };
+  tx.oncomplete=()=>{db.close();resolve(result);};
+  tx.onabort=()=>{db.close();reject(tx.error);};
+ };
+});
+
+const updateRubyOverride=(overrides,key,value)=>{
+ const next={...overrides};
+ if(value)next[key]=value;
+ else delete next[key];
+ return next;
+};
+const notifyRubyOverride=key=>{
+ try {window.dispatchEvent(new CustomEvent(rubyStorageEvent,{detail:key}));}
+ catch(_){/* Storage and the active view do not depend on notification. */}
+};
+const persistRubyOverride=(key,position,value)=>{
+ const writeLocal=()=>{
+  const next=updateRubyOverride(readLocalRubyOverrides(key),position,value);
+  localStorage.setItem(key,JSON.stringify(next));
+  return next;
+ };
+ if(typeof indexedDB==='undefined')return writeLocal();
+ const previous=rubyPendingWrites.get(key);
+ const task=(previous || Promise.resolve()).catch(()=>{}).then(async()=>{
+  let backup;
+  try {backup=await accessRubyBackup(key);}
+  catch(_){return writeLocal();}
+  if(backup===undefined){
+   try{return writeLocal();}
+   catch(_){/* Fall back to IndexedDB when this origin cannot write localStorage. */}
+  }
+  return accessRubyBackup(key,persisted=>updateRubyOverride(persisted ?? readLocalRubyOverrides(key),position,value));
+ });
+ rubyPendingWrites.set(key,task);
+ const finish=()=>{if(rubyPendingWrites.get(key)===task)rubyPendingWrites.delete(key);};
+ task.then(finish,finish);
+ return task;
+};
+
 const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset=0, referenceRanges=null,renderText=(value)=>value}) => {
- const source=String(text || ''),originalDocument=settings?.document || {text:'',annotations:[]};
+ const source=String(text || ''),originalDocument=settings?.document || emptyRubyDocument;
  const documentData=useMemo(()=>{
   if(!referenceRanges?.length && contextText===null)return originalDocument;
   const context=contextText ?? source,start=contextText===null?0:contextOffset;
@@ -600,7 +708,7 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
     .map(item=>({...item,start:item.start-start,end:item.end-start}))};
  },[originalDocument,source,contextText,contextOffset,referenceRanges]);
  const enabled=Boolean(settings?.enabled),host=useRef(null),editingRef=useRef(null),composingEdit=useRef(false);
- const [revealed,setRevealed]=useState(false),[visible,setVisible]=useState(false),[tokenizer,setTokenizer]=useState(null),[error,setError]=useState(''),[revision,setRevision]=useState(0),[editing,setEditing]=useState(null),[editValue,setEditValue]=useState(''),[editorSide,setEditorSide]=useState('left');
+ const [revealed,setRevealed]=useState(false),[visible,setVisible]=useState(false),[tokenizer,setTokenizer]=useState(null),[error,setError]=useState(''),[revision,setRevision]=useState(0),[saveNotice,setSaveNotice]=useState(null),[editing,setEditing]=useState(null),[editValue,setEditValue]=useState(''),[editorSide,setEditorSide]=useState('left');
  const context=contextText ?? source,documentAt=originalDocument.text.indexOf(context);
  const documentOffset=context && documentAt>=0 && originalDocument.text.indexOf(context,documentAt+1)<0?documentAt+contextOffset:null;
  const storageKey='yuban-furigana:'+rubyKey(originalDocument.text)+':'+(documentOffset!==null?'document':rubyKey(context)+':'+contextOffset+':'+rubyKey(source));
@@ -617,24 +725,77 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
  const needsDictionary=Array.from(source.matchAll(/\p{Script=Han}/gu)).some(match=>!originals.some(item=>match.index>=item.start && match.index<item.end));
  useEffect(()=>{
   if(!active || !visible || !needsDictionary)return;
-  let cancelled=false;loadJapaneseTokenizer().then(value=>value.tokenize(contextText ?? source)).then(tokens=>{if(!cancelled){const start=contextText===null?0:contextOffset,end=start+source.length;const projected=tokens.flatMap(token=>{const at=token.word_position-1,last=at+token.surface_form.length;if(token.unresolvedCompound && at<end && last>start){const a=Math.max(start,at),b=Math.min(end,last);return [{...token,surface_form:source.slice(a-start,b-start),word_position:a-start+1}];}return at>=start && last<=end?[{...token,word_position:at-start+1}]:[];});setTokenizer({tokenize:()=>projected});}}).catch(reason=>{if(!cancelled)setError(reason.message);});return ()=>{cancelled=true;};
- },[active,visible,needsDictionary,source,contextText,contextOffset]);
+  let cancelled=false;
+  const context=contextText ?? source,start=contextText===null?0:contextOffset,end=start+source.length;
+  loadJapaneseTokenizer().then(value=>value.tokenize(context)).then(tokens=>{
+   if(cancelled)return;
+   const projected=tokens.flatMap(token=>{
+    const at=token.word_position-1,last=at+token.surface_form.length;
+    if(token.unresolvedCompound && at<end && last>start){
+     const clippedStart=Math.max(start,at),clippedEnd=Math.min(end,last);
+     return [{...token,surface_form:source.slice(clippedStart-start,clippedEnd-start),word_position:clippedStart-start+1}];
+    }
+    return at>=start && last<=end?[{...token,word_position:at-start+1}]:[];
+   });
+   const numericReferenceReadings=borrowNumericCounterRuby(context,originalDocument,tokens)
+    .filter(item=>item.start>=start && item.end<=end)
+    .map(item=>({...item,start:item.start-start,end:item.end-start}));
+   setTokenizer({tokenize:()=>projected,numericReferenceReadings});
+  }).catch(reason=>{if(!cancelled)setError(reason.message);});
+  return ()=>{cancelled=true;};
+ },[active,visible,needsDictionary,source,contextText,contextOffset,originalDocument]);
  useEffect(()=>{
-  const changed=event=>{if(event.detail===storageKey)setRevision(n=>n+1);};window.addEventListener('yuban-furigana-changed',changed);return ()=>window.removeEventListener('yuban-furigana-changed',changed);
+  const changed=event=>{if(event.detail===storageKey)setRevision(n=>n+1);};window.addEventListener(rubyStorageEvent,changed);return ()=>window.removeEventListener(rubyStorageEvent,changed);
  },[storageKey]);
- const [overrides,storageError]=useMemo(()=>{try{return [JSON.parse(localStorage.getItem(storageKey)||'{}'),''];}catch(_){return [{},'讀音更正暫存不可用'];}},[storageKey,revision]);
+ useEffect(()=>{
+  if(!active || typeof indexedDB==='undefined' || rubySessionOverrides.has(storageKey))return;
+  let cancelled=false;
+  accessRubyBackup(storageKey).then(value=>{
+   if(!cancelled && value!==undefined && !rubySessionOverrides.has(storageKey)){
+    rubySessionOverrides.set(storageKey,value);
+    setRevision(n=>n+1);
+   }
+  }).catch(()=>{});
+  return ()=>{cancelled=true;};
+ },[active,storageKey]);
+ const overrides=useMemo(()=>rubySessionOverrides.get(storageKey) ?? readLocalRubyOverrides(storageKey),[storageKey,revision]);
  const localOverrides=useMemo(()=>documentOffset===null?overrides:Object.fromEntries(Object.entries(overrides).map(([key,value])=>{const colon=key.indexOf(':');return [(Number(key.slice(0,colon))-documentOffset)+key.slice(colon),value];})),[overrides,documentOffset]);
  const readings=useMemo(()=>buildFuriganaReadings(source,documentData,tokenizer,localOverrides),[source,documentData,tokenizer,localOverrides]);
- const edit=item=>{editingRef.current=item;composingEdit.current=false;setEditing(item);setEditValue(item.reading || '');};
+ const [dictionaryCandidates,setDictionaryCandidates]=useState(null);
+ useEffect(()=>{
+  if(!editing)return;
+  let cancelled=false;
+  loadJapaneseTokenizer().then(dictionary=>dictionary.lookupReadings(editing.base))
+   .then(readings=>{if(!cancelled)setDictionaryCandidates({item:editing,readings});})
+   .catch(()=>{if(!cancelled)setDictionaryCandidates({item:editing,error:true});});
+  return ()=>{cancelled=true;};
+ },[editing]);
+ const edit=item=>{setDictionaryCandidates(null);editingRef.current=item;composingEdit.current=false;setEditing(item);setEditValue(item.reading || '');};
  const cancelEdit=()=>{editingRef.current=null;setEditing(null);setError('');};
  const saveEdit=(value=editValue)=>{
   const item=editingRef.current;if(!item)return;
-  const next={...overrides},key=(item.start+(documentOffset ?? 0))+':'+item.base;
-  if(!value.trim())delete next[key];
-  else if(!rubyReadingValid(value)){setError('請輸入平假名或片假名讀音');return;}
-  else next[key]=toHiragana(value.trim());
-  try{localStorage.setItem(storageKey,JSON.stringify(next));window.dispatchEvent(new CustomEvent('yuban-furigana-changed',{detail:storageKey}));setError('');editingRef.current=null;setEditing(null);}
-  catch(_){setError('更正未保存，請確認瀏覽器可使用本機儲存');}
+  if(value.trim() && !rubyReadingValid(value)){setError('請輸入平假名或片假名讀音');return;}
+  const position=(item.start+(documentOffset ?? 0))+':'+item.base;
+  const reading=toHiragana(value.trim());
+  const next=updateRubyOverride(rubySessionOverrides.get(storageKey) ?? overrides,position,reading);
+  rubySessionOverrides.set(storageKey,next);
+  editingRef.current=null;
+  setEditing(null);
+  setError('');
+  setSaveNotice(null);
+  setRevision(n=>n+1);
+  const warn=()=>{
+   if(rubySessionOverrides.get(storageKey)===next)setSaveNotice({key:storageKey,text:'讀音已套用至本次工作階段，瀏覽器無法永久保存。'});
+  };
+  try {
+   Promise.resolve(persistRubyOverride(storageKey,position,reading)).then(persisted=>{
+    if(rubySessionOverrides.get(storageKey)!==next)return;
+    rubySessionOverrides.set(storageKey,persisted);
+    notifyRubyOverride(storageKey);
+   },warn);
+  } catch(_){warn();}
+  // A notification failure must not affect the edited view or persistence.
+  notifyRubyOverride(storageKey);
  };
  if(!/\p{Script=Han}/u.test(source))return hidden?null:renderText(source,0);
  if(!active)return hidden?<button type="button" data-furigana-reveal data-furigana-copy-ignore onPointerDown={event=>event.preventDefault()} onClick={event=>{event.stopPropagation();setRevealed(revealKey);}} aria-label="點擊顯示本格讀音" className="text-slate-500" style={{fontSize:'0.45em',lineHeight:1}}>讀音</button>:source;
@@ -649,11 +810,19 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
    onChange={event=>setEditValue(event.target.value)} onCompositionStart={()=>{composingEdit.current=true;}} onCompositionEnd={()=>{composingEdit.current=false;}}
    onBlur={event=>{if(!composingEdit.current && !event.currentTarget.parentElement?.contains(event.relatedTarget))saveEdit(event.currentTarget.value);}}
    style={{font:'inherit',lineHeight:1.15,width:`${Math.max(3,Array.from(editValue).length+1)}em`,maxWidth:'70vw',padding:'0 0.15em',border:'1px solid #60a5fa',borderRadius:3,background:'#eff6ff',color:'#0f172a'}}/>
-  <span role="group" aria-label="讀音編輯操作" style={{position:'absolute',top:'100%',left:editorSide==='left'?0:undefined,right:editorSide==='right'?0:undefined,display:'flex',gap:6,maxWidth:'calc(100vw - 24px)',padding:4,whiteSpace:'nowrap',fontSize:12,lineHeight:1.3,background:'white',border:'1px solid #93c5fd',borderRadius:4,zIndex:90,boxShadow:'0 2px 5px #0002'}} onPointerDown={event=>event.preventDefault()}>
+  <span role="group" aria-label="讀音編輯操作" style={{position:'absolute',top:'100%',left:editorSide==='left'?0:undefined,right:editorSide==='right'?0:undefined,display:'flex',flexWrap:'wrap',gap:6,width:'max-content',maxWidth:'min(20rem, calc(100vw - 24px))',padding:4,whiteSpace:'nowrap',fontSize:12,lineHeight:1.3,background:'white',border:'1px solid #93c5fd',borderRadius:4,zIndex:90,boxShadow:'0 2px 5px #0002'}} onPointerDown={event=>event.preventDefault()}>
+   <span role="group" aria-label="離線字典候選" style={{display:'flex',flexWrap:'wrap',gap:6,whiteSpace:'normal',maxHeight:'30vh',overflowY:'auto',flexBasis:'100%'}}>
+    {dictionaryCandidates?.item!==editing ? <span role="status">查詢讀音中…</span> :
+     dictionaryCandidates.error ? <span role="status">離線字典暫時無法使用，可自行輸入</span> :
+     !dictionaryCandidates.readings.length ? <span role="status">字典未收錄，可自行輸入</span> :
+     dictionaryCandidates.readings.map(reading=><button type="button" key={reading} lang="ja"
+      aria-label={`採用讀音 ${reading}`} style={{border:'1px solid #93c5fd',borderRadius:3,padding:'0.15em 0.5em',background:'#eff6ff'}}
+      onClick={()=>saveEdit(reading)}>{reading}</button>)}
+   </span>
    <button type="button" onClick={()=>saveEdit()}>保存</button><button type="button" onClick={()=>saveEdit('')}>恢復來源</button><button type="button" onClick={cancelEdit}>取消</button>
    {error && <span role="status" style={{whiteSpace:'normal',minWidth:80,maxWidth:160}}>{error}</span>}
   </span>
- </span>:<button type="button" data-furigana-reading aria-label={`更正${item.base}讀音`} title={`讀音來源：${item.source==='original'?(item.origin==='same-word'?'原文同詞（其他位置）':'原文對應位置'):item.source==='manual'?'手動更正':'離線字典推測'}；點擊原位編輯`}
+ </span>:<button type="button" data-furigana-reading aria-label={`更正${item.base}讀音`} title={`讀音來源：${item.source==='original'?(item.origin==='same-word'?'原文同詞（其他位置）':item.origin==='counter-context'?'原文相同數量與上下文':'原文對應位置'):item.source==='manual'?'手動更正':'離線字典推測'}；點擊原位編輯`}
   onClick={event=>{event.stopPropagation();edit(item);}} style={{font:'inherit',color:'inherit',lineHeight:'inherit',padding:0,border:0,background:'transparent',cursor:'text'}}>{item.reading || '補讀音'}</button>;
  const nodes=[];let cursor=0;
  for(const item of [...readings,...unknownItems].sort((a,b)=>a.start-b.start)){
@@ -664,7 +833,7 @@ const FuriganaView = ({text,settings,hidden=false,contextText=null,contextOffset
  return <span ref={host} data-furigana-view data-furigana-copy-ignore={hidden || undefined} style={{lineHeight:1.9}}>
   {hidden?<span style={{fontSize:'0.55em',fontWeight:400}}>{readings.length?readings.map(item=><React.Fragment key={item.start}>{readingControl(item)}{' '}</React.Fragment>):unknownItems.length?readingControl(unknownItems[0]):tokenizer?'讀音未收錄':'讀音載入中…'}</span>:nodes}
   {error && !editing && <span role="status" style={{fontSize:'0.5em'}}>{error}</span>}
-  {storageError && <span role="status" style={{fontSize:'0.5em'}}>{storageError}</span>}
+  {saveNotice?.key===storageKey && <span role="status" style={{fontSize:'0.5em'}}>{saveNotice.text}</span>}
   {hidden && <button type="button" aria-label="隱藏本格讀音" onClick={event=>{event.stopPropagation();cancelEdit();setRevealed(false);}} style={{fontSize:'0.4em'}}>隱藏</button>}
  </span>;
 };
@@ -963,7 +1132,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.389 · furigana-dictionary-choices";
+const APP_VERSION = "v5.390 · furigana-direct-save";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
