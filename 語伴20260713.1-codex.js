@@ -1132,7 +1132,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.390 · furigana-direct-save";
+const APP_VERSION = "v5.391 · bilingual-textbook-alignment";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8899,9 +8899,9 @@ const cleanSubtitleMarkdown = text => String(text || '').replace(/\*+/gu,(mark,o
     mark==='*' && /\p{N}$/u.test(source.slice(0,offset)) && /^\p{N}/u.test(source.slice(offset+1)) ? mark : '').replace(/\\(?=[*_`])/gu,'');
 // Sentence terminals include danda, Arabic question marks and other Unicode
 // sentence punctuation. Keep UTF-16 offsets for matches against the book.
+const unicodeReferenceSentenceSegmenter = typeof Intl?.Segmenter==='function' ? new Intl.Segmenter(undefined,{granularity:'sentence'}) : null;
 const getUnicodeReferenceSentences = text => {
-    const segmenter = typeof Intl?.Segmenter==='function' ? new Intl.Segmenter(undefined,{granularity:'sentence'}) : null;
-    const pieces = segmenter ? Array.from(segmenter.segment(text), part=>({text:part.segment,index:part.index})) :
+    const pieces = unicodeReferenceSentenceSegmenter ? Array.from(unicodeReferenceSentenceSegmenter.segment(text), part=>({text:part.segment,index:part.index})) :
         Array.from(text.matchAll(/[^\p{Sentence_Terminal}]+(?:\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*)?/gu), match=>({text:match[0],index:match.index}));
 
     // Only balanced brackets constrain sentence boundaries. A complete
@@ -9007,6 +9007,47 @@ const normalizeSubtitleReading = (text,readings=[],fold=value=>value) => {
     const result=normalizeSubtitleUnicode(expanded);
     return {key:result.key,units:result.units.map(unit=>({...unit,start:positions[unit.start]?.start ?? text.length,end:positions[unit.end-1]?.end ?? text.length}))};
 };
+const buildSubtitleReadingPaths = (text,readings,fold) => {
+    const spelling=normalizeSubtitleReading(text,[],fold);
+    const units=spelling.units;
+    const nodes=Array.from({length:units.length+1},()=>new Map());
+    const connect=(from,to,key)=>{
+        const chars=Array.from(key);
+        for(const [index,char] of chars.entries()){
+            const next=index===chars.length-1 ? to : nodes.push(new Map())-1;
+            const edges=nodes[from].get(char) || [];
+            edges.push(next);nodes[from].set(char,edges);from=next;
+        }
+    };
+    units.forEach((unit,i)=>connect(i,i+1,unit.key));
+    const starts=new Map(),ends=new Map();
+    units.forEach((unit,i)=>{if(!starts.has(unit.start))starts.set(unit.start,i);ends.set(unit.end,i+1);});
+    for(const {start,end,base,reading} of readings){
+        if(text.slice(start,end)!==base || /\p{N}/u.test(base+reading))continue;
+        const from=starts.get(start),to=ends.get(end);
+        const key=normalizeSubtitleReading(reading,[],fold).key;
+        if(from===undefined || to===undefined || from>=to || !key ||
+            key===units.slice(from,to).map(unit=>unit.key).join(''))continue;
+        connect(from,to,key);
+    }
+    return {nodes,end:units.length};
+};
+const shareSubtitleReadingPath = (a,b) => {
+    const pending=[[0,0]],seen=new Set();
+    while(pending.length){
+        const [left,right]=pending.pop();
+        if(left===a.end && right===b.end)return true;
+        const key=left*b.nodes.length+right;
+        if(seen.has(key))continue;
+        if(seen.size>=6000)return false;
+        seen.add(key);
+        for(const [char,next] of a.nodes[left]){
+            const other=b.nodes[right].get(char);
+            if(other)for(const i of next)for(const j of other)pending.push([i,j]);
+        }
+    }
+    return false;
+};
 const getSubtitleSpanDifferences = (raw,reference) => {
     const index=text=>{const normalized=normalizeSubtitleUnicode(text),chars=[],positions=[];for(const unit of normalized.units)for(const char of unit.key){chars.push(char);positions.push(unit);}return {chars,positions};};
     const a=index(raw),b=index(reference),n=a.chars.length,m=b.chars.length,w=m+1;
@@ -9034,20 +9075,30 @@ const addJapaneseIterationEvidence = (text,readings) => readings.map(item=>{
         return {...item,end:item.end+1,base:item.base+'々',reading:item.reading+item.reading,source:'iteration-candidate'};
     return item;
 });
-const getJapaneseCueReadingKeys = (text,tokens,readings,fold) => {
-    const variants=[readings];
-    const limit=64;
+const getJapaneseDictionaryReadingAlternatives = (text,tokens,readings,fold) => {
+    const eligible=[];
     for(const token of tokens){
         if(token.wholeCandidate || token.unresolvedCompound || token.numericCompound || token.pos_detail_1==='固有名詞' ||
             !token.dictionaryReadings?.length || !/\p{Script=Han}/u.test(token.surface_form) || /\p{N}/u.test(token.surface_form))continue;
         const base=token.surface_form,start=token.word_position-1,end=start+base.length;
         if(text.slice(start,end)!==base)continue;
-        const current=readings.filter(item=>item.start<end && item.end>start);
-        if(!current.length || current.some(item=>item.start<start || item.end>end))continue;
-        const alternates=[...new Set(token.dictionaryReadings.map(fold))]
-            .filter(reading=>reading!==fold(token.reading || '') && /^[\p{Script=Hiragana}\p{M}ー]+$/u.test(reading));
-        if(!alternates.length)continue;
-        const expanded=variants.flatMap(items=>alternates.map(reading=>[
+        const primary=fold(token.reading || '');
+        const alternatives=[...new Set(token.dictionaryReadings.map(fold))]
+            .filter(reading=>reading!==primary && /^[\p{Script=Hiragana}\p{M}ー]+$/u.test(reading));
+        if(!alternatives.length)continue;
+        let low=0,high=readings.length;
+        while(low<high){const middle=(low+high)>>>1;if(readings[middle].end<=start)low=middle+1;else high=middle;}
+        const covered=[];
+        while(readings[low]?.start<end)covered.push(readings[low++]);
+        if(!covered.length || covered.some(item=>item.start<start || item.end>end || item.origin==='aligned'))continue;
+        eligible.push({base,start,end,alternatives});
+    }
+    return eligible;
+};
+const getJapaneseCueReadingKeys = (text,spans,readings,fold) => {
+    const variants=[readings],limit=64;
+    for(const {base,start,end,alternatives} of spans){
+        const expanded=variants.flatMap(items=>alternatives.map(reading=>[
             ...items.filter(item=>item.end<=start || item.start>=end),{base,start,end,reading}
         ]));
         variants.push(...expanded.slice(0,limit-variants.length));
@@ -9057,33 +9108,136 @@ const getJapaneseCueReadingKeys = (text,tokens,readings,fold) => {
     const keys=[...new Set(variants.map(items=>normalizeSubtitleReading(text,items,fold).key))];
     return keys.slice(1);
 };
-const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourceLine=-1) => {
-    let entries=index.entries || [];
-    if(entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000) {
-        const grams=new Set(cues.flatMap(cue=>{const key=normalizeSubtitleUnicode(cue.text || '').key;return Array.from({length:Math.max(0,key.length-4)},(_,i)=>key.slice(i,i+5));}));
-        const ranked=entries.map(entry=>({line:entry.sourceLine,score:[...grams].reduce((sum,gram)=>sum+Number(entry.raw.includes(gram)),0)})).filter(item=>item.score>=2).sort((a,b)=>b.score-a.score).slice(0,3).map(item=>item.line);
-        if(sourceLine>=0)ranked.push(sourceLine);
-        entries=entries.filter(entry=>ranked.some(line=>Math.abs(entry.sourceLine-line)<=8));
+const referenceLessonMarker = /^[\s◆◇●○▪■□▶►]+/u;
+const japaneseKanaEvidence = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
+const foldJapaneseSubtitleReading = value => value.normalize('NFKC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60));
+const japaneseDocumentFields = new WeakMap();
+// Kana or authored ruby establishes Japanese within a sentence, rather than
+// classifying a book (or an entire bilingual line) by the current audio.
+const getJapaneseDocumentFields = document => {
+    if(japaneseDocumentFields.has(document))return japaneseDocumentFields.get(document);
+    const rows=[],annotations=document.annotations || [];
+    let offset=0,annotation=0;
+    for(const line of document.text.split('\n')){
+        const fields=[];
+        if(japaneseKanaEvidence.test(line) || annotations[annotation]?.start<offset+line.length){
+            for(const {text,index:start} of getUnicodeReferenceSentences(line)){
+                const end=start+text.length,ruby=[];
+                while(annotations[annotation]?.start<offset+end){
+                    const item=annotations[annotation++];
+                    if(item.start>=offset+start && item.end<=offset+end)
+                        ruby.push({...item,start:item.start-offset,end:item.end-offset});
+                }
+                if(japaneseKanaEvidence.test(text.normalize('NFKC')) || ruby.length)
+                    fields.push({start,end,ruby});
+            }
+        }
+        while(annotations[annotation]?.start<offset+line.length)annotation++;
+        rows.push(fields);offset+=line.length+1;
     }
-    if(!entries.length)return null;
-    const starts=[0];for(const line of document.text.split('\n'))starts.push(starts.at(-1)+line.length+1);
-    const annotations=[],rows=[];let text='';
-    for(const entry of entries){const at=text.length;rows.push({...entry,at});text+=entry.raw+'\n';for(const item of document.annotations || [])if(item.start>=starts[entry.sourceLine] && item.end<=starts[entry.sourceLine]+entry.raw.length)annotations.push({...item,start:at+item.start-starts[entry.sourceLine],end:at+item.end-starts[entry.sourceLine]});}
-    const tokens=await tokenizer.tokenize(text);
-    const reference=addJapaneseIterationEvidence(text,buildFuriganaReadings(text,{text,annotations}, {tokenize:()=>tokens}));
-    const referenceReadings=new Map(rows.map(row=>[row.sourceLine,reference.filter(item=>item.start>=row.at && item.end<=row.at+row.raw.length).map(item=>({...item,start:item.start-row.at,end:item.end-row.at}))]));
-    const cueReadings=new Map(),cueReadingKeys=new Map();
-    const fold=value=>value.normalize('NFC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60));
+    japaneseDocumentFields.set(document,rows);
+    return rows;
+};
+
+const japaneseReferenceSearchCache=new WeakMap();
+const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourceLine=-1) => {
+    const fieldsByLine=getJapaneseDocumentFields(document);
+    const fold=foldJapaneseSubtitleReading;
+    const cueReadings=new Map(),cueReadingKeys=new Map(),cueReadingPaths=new Map(),searchKeys=new Set();
     for(const cue of cues){
         const raw=cue?.text || '';
         if(!raw || cueReadings.has(raw) || raw.length>3000)continue;
-        const tokens=await tokenizer.tokenize(raw);
+        const tokens=tokenizer ? await tokenizer.tokenize(raw) : [];
         const readings=addJapaneseIterationEvidence(raw,buildFuriganaReadings(raw,{text:'',annotations:[],libraryAnnotations:document.annotations},{tokenize:()=>tokens}));
         cueReadings.set(raw,readings);
-        const alternatives=getJapaneseCueReadingKeys(raw,tokens,readings,fold);
+        const spans=getJapaneseDictionaryReadingAlternatives(raw,tokens,readings,fold);
+        const alternatives=getJapaneseCueReadingKeys(raw,spans,readings,fold);
+        cueReadingPaths.set(raw,readings.concat(spans.flatMap(({alternatives,...span})=>alternatives.map(reading=>({...span,reading})))));
         if(alternatives.length)cueReadingKeys.set(raw,alternatives);
+        searchKeys.add(normalizeSubtitleUnicode(raw).key);
+        searchKeys.add(normalizeSubtitleReading(raw,readings,fold).key);
+        for(const key of alternatives.slice(0,8))searchKeys.add(key);
     }
-    return {referenceReadings,cueReadings,cueReadingKeys,fold};
+    let entries=index.entries || [];
+    const large=entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000;
+    if(large){
+        let cached=japaneseReferenceSearchCache.get(index);
+        if(cached?.document!==document){
+            const keys=entries.map(({raw,sourceLine})=>(fieldsByLine[sourceLine] || []).map(({start,end,ruby})=>{
+                const part=raw.slice(start,end);
+                const surface=normalizeSubtitleUnicode(part).key;
+                const reading=normalizeSubtitleReading(part,ruby.map(item=>({...item,start:item.start-start,end:item.end-start})),fold).key;
+                return surface===reading?[surface]:[surface,reading];
+            }).flat());
+            cached={document,keys};japaneseReferenceSearchCache.set(index,cached);
+        }
+        // Search both source spelling and publisher ruby before selecting
+        // dictionary work. Include all matches, even repeated headwords, so
+        // the shortlist cannot turn a known duplicate into a unique hit.
+        const gramSizes=[3,4];
+        const grams=gramSizes.map(size=>new Set([...searchKeys].flatMap(key=>{
+            const chars=Array.from(key);
+            return Array.from({length:Math.max(0,chars.length-size+1)},(_,i)=>chars.slice(i,i+size).join(''));
+        })));
+        const candidates=new Set();
+        entries.forEach((entry,i)=>{
+            if(sourceLine>=0 && Math.abs(entry.sourceLine-sourceLine)<=8)candidates.add(i);
+            for(const key of cached.keys[i]){
+                if(searchKeys.has(key)){candidates.add(i);break;}
+                const chars=Array.from(key);
+                if(gramSizes.some((size,rank)=>{
+                    const found=new Set();
+                    for(let at=0;at<=chars.length-size;at++){
+                        const gram=chars.slice(at,at+size).join('');
+                        if(grams[rank].has(gram))found.add(gram);
+                        if(found.size>=(size===4?2:3))return true;
+                    }
+                    return false;
+                })){candidates.add(i);break;}
+            }
+        });
+        const neighbours=new Set();
+        for(const i of candidates)for(let j=Math.max(0,i-2);j<=Math.min(entries.length-1,i+2);j++)neighbours.add(j);
+        entries=entries.filter((_,i)=>neighbours.has(i));
+        if(entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000)return null;
+    }
+    if(!entries.length)return null;
+    const annotations=[],rows=[],referenceFields=new Map();let text='';
+    for(const entry of entries){
+        const fields=(fieldsByLine[entry.sourceLine] || []).map(field=>({...field}));
+        referenceFields.set(entry.sourceLine,fields);
+        for(const {start,end,ruby} of fields){
+            const at=text.length,part=entry.raw.slice(start,end);
+            rows.push({sourceLine:entry.sourceLine,start,at,end:at+part.length});
+            text+=part+'\n';
+            for(const item of ruby)annotations.push({...item,start:at+item.start-start,end:at+item.end-start});
+        }
+    }
+    if(!rows.length)return null;
+    const tokens=tokenizer ? await tokenizer.tokenize(text) : [];
+    // Reference readings are position-bound. Do not borrow a different
+    // occurrence's ruby as evidence for a candidate location.
+    const reference=addJapaneseIterationEvidence(text,buildFuriganaReadings(text,{text,annotations,libraryAnnotations:[]},{tokenize:()=>tokens}));
+    const referenceReadings=new Map();
+    const referenceAlternatives=getJapaneseDictionaryReadingAlternatives(text,tokens,reference,fold);
+    let reading=0,alternative=0;
+    for(const row of rows){
+        const spans=referenceReadings.get(row.sourceLine) || [];
+        while(reference[reading]?.start<row.end){
+            const item=reference[reading++];
+            if(item.start>=row.at && item.end<=row.end)
+                spans.push({...item,start:row.start+item.start-row.at,end:row.start+item.end-row.at});
+        }
+        const field=referenceFields.get(row.sourceLine).find(item=>item.start===row.start);
+        field.alternatives=[];
+        while(referenceAlternatives[alternative]?.start<row.end){
+            const {alternatives,...span}=referenceAlternatives[alternative++];
+            if(span.start<row.at || span.end>row.end)continue;
+            for(const reading of alternatives)field.alternatives.push({...span,start:span.start-row.at,end:span.end-row.at,reading});
+        }
+        referenceReadings.set(row.sourceLine,spans);
+    }
+    return {referenceReadings,referenceFields,cueReadings,cueReadingKeys,cueReadingPaths,fold};
 };
 
 const getSubtitleNumberKeys = value => value.match(/[+−-]?\p{N}+(?:[.,:*/٫٬]\p{N}+)*(?:[%٪‰])?/gu) || [];
@@ -9120,13 +9274,13 @@ const getAnchoredSubtitleQuantityDifference = (raw,reference,rawNorm,refNorm) =>
     const [start,end]=rawBounds,text=reference.slice(...refBounds);
     return {start,end,text,from:raw.slice(start,end),to:text,kind:'spelling'};
 };
-const hasBoundedSubtitleReadingDifference = (query,key,maxCost) => {
+const hasBoundedSubtitleReadingDifference = (query,key,maxCost,{minimumEdge=4,coverage=.75}={}) => {
     if(!haveSameSubtitleNumberKeys(query,key))return false;
     const raw=Array.from(query),reference=Array.from(key);
     let head=0,tail=0;
     while(head<raw.length && raw[head]===reference[head])head++;
     while(tail<Math.min(raw.length,reference.length)-head && raw.at(-1-tail)===reference.at(-1-tail))tail++;
-    if(head<4 || tail<4 || head+tail<Math.max(raw.length,reference.length)*.75)return false;
+    if(head<minimumEdge || tail<minimumEdge || head+tail<Math.max(raw.length,reference.length)*coverage)return false;
     const from=raw.slice(head,raw.length-tail),to=reference.slice(head,reference.length-tail);
     if(!from.length || !to.length || Math.max(from.length,to.length)>3)return false;
     const row=Array.from({length:to.length+1},(_,i)=>i);
@@ -9145,19 +9299,38 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
     const profile=searchIndex.readingProfile;
     const normalize=(text,readings)=>profile?normalizeSubtitleReading(text,readings,profile.fold):normalizeSubtitleUnicode(text);
     const lineTexts=new Map(),offsets=[],pieces=[];
-    let length=0,previousLine=-10,previousKey='';
+    let length=0,previousLine=-10,previousKey='',previousFieldEndedLine=true;
     const unspaced=/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}]/u;
+    // Keep the full source line for rendering. The optional reading
+    // channel can index disjoint fields and cannot match across skipped prose.
+    const fieldSpans=[];
     for(const entry of searchIndex?.entries || []) {
         lineTexts.set(entry.sourceLine,entry.raw);
-        const normalized=normalize(entry.raw,profile?.referenceReadings.get(entry.sourceLine));
-        if(!normalized.key)continue;
-        if(length) {
-            const separator=entry.sourceLine-previousLine>4?'\0':unspaced.test(previousKey.at(-1)+normalized.key[0])?'':' ';
-            pieces.push(separator);for(let i=0;i<separator.length;i++)offsets.push(null);length+=separator.length;
+        const fields=profile?.referenceFields ? profile.referenceFields.get(entry.sourceLine) || [] : [{start:0,end:entry.raw.length}];
+        if(!fields.length){previousFieldEndedLine=false;continue;}
+        for(const field of fields){
+            const part=entry.raw.slice(field.start,field.end);
+            const readings=profile?.referenceReadings.get(entry.sourceLine)?.flatMap(item=>
+                item.start>=field.start && item.end<=field.end?[{...item,start:item.start-field.start,end:item.end-field.start}]:[]);
+            const normalized=normalize(part,readings);
+            if(!normalized.key)continue;
+            if(length) {
+                const skipped=profile?.referenceFields && (!previousFieldEndedLine || previousLine===entry.sourceLine && /[\p{L}\p{N}]/u.test(entry.raw.slice(fieldSpans.at(-1)?.field.end,field.start)) ||
+                    previousLine!==entry.sourceLine && /[\p{L}\p{N}]/u.test(entry.raw.slice(0,field.start)));
+                const separator=skipped || entry.sourceLine-previousLine>4?'\0':unspaced.test(previousKey.at(-1)+normalized.key[0])?'':' ';
+                pieces.push(separator);for(let i=0;i<separator.length;i++)offsets.push(null);length+=separator.length;
+            }
+            const start=length;
+            pieces.push(normalized.key);
+            for(const unit of normalized.units){
+                const position={...unit,sourceLine:entry.sourceLine,start:field.start+unit.start,end:field.start+unit.end};
+                for(let i=0;i<unit.key.length;i++)offsets.push(position);
+            }
+            length+=normalized.key.length;previousLine=entry.sourceLine;previousKey=normalized.key;
+            if(profile?.referenceFields)fieldSpans.push({start,end:length,sourceLine:entry.sourceLine,field,key:normalized.key,part,readings});
+            previousFieldEndedLine=true;
         }
-        pieces.push(normalized.key);
-        for(const unit of normalized.units){const position={...unit,sourceLine:entry.sourceLine};for(let i=0;i<unit.key.length;i++)offsets.push(position);}
-        length+=normalized.key.length;previousLine=entry.sourceLine;previousKey=normalized.key;
+        if(profile?.referenceFields && /[\p{L}\p{N}]/u.test(entry.raw.slice(fields.at(-1).end)))previousFieldEndedLine=false;
     }
     const sequence=pieces.join('');
     const boundary=(range,last)=>{
@@ -9177,9 +9350,10 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
     return (raw,{sourceLine=-1,sequential=false,after=[],before=[],exactOnly=false,throughDocumentEnd=false,allowShort=false}={})=>{
         const query=normalize(raw,profile?.cueReadings.get(raw)).key;
         const queryLength=Array.from(query).length;
-        if(!query || (queryLength<4 && !after.length && !before.length && !allowShort))return {reason:'short_without_adjacent_context'};
+        const shortAuthoredCandidate=Boolean(profile?.referenceFields && queryLength>=2 && japaneseKanaEvidence.test(raw));
+        if(!query || (queryLength<4 && !after.length && !before.length && !allowShort && !shortAuthoredCandidate))return {reason:'short_without_adjacent_context'};
         const shortReading=Boolean(profile && queryLength<12);
-        if(shortReading && Array.from(normalizeSubtitleUnicode(raw).key).length<4)return {reason:'insufficient_reading_context'};
+        if(shortReading && !profile?.referenceFields && Array.from(normalizeSubtitleUnicode(raw).key).length<4)return {reason:'insufficient_reading_context'};
         let afterIndex=after.length?boundary(after.at(-1),true):-1,beforeIndex=before.length?boundary(before[0],false):-1;
         if((after.length && afterIndex<0)||(before.length && beforeIndex<0))return {reason:'invalid_adjacent_boundary'};
         if(afterIndex>=0){while(offsets[afterIndex+1]?.end===offsets[afterIndex]?.end && offsets[afterIndex+1]?.sourceLine===offsets[afterIndex]?.sourceLine)afterIndex++;afterIndex++;while(sequence[afterIndex]===' ')afterIndex++;}
@@ -9199,7 +9373,8 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         const endsAtSentenceBoundaries=(first,last)=>{
             const prefix=lineTexts.get(first.sourceLine).slice(0,first.start).replace(/[\s\p{Ps}\p{Pi}"']+$/u,'');
             const suffix=lineTexts.get(last.sourceLine).slice(last.end).replace(/^[\s\p{Pe}\p{Pf}"']+/u,'');
-            return (!prefix || /\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(prefix)) &&
+            const opening=prefix.replace(referenceLessonMarker,'');
+            return (!opening || /\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*$/u.test(opening)) &&
                 (!suffix || /^\p{Sentence_Terminal}/u.test(suffix));
         };
 
@@ -9218,11 +9393,40 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             // the complete spoken span and an actual text boundary at each end.
             const completeSpan=Boolean(profile && endsAtSentenceBoundaries(first,last));
             if((shortReading || key!==query) && !completeSpan)continue;
+            if(profile && shortReading && normalizeSubtitleUnicode(raw).key.length<4 &&
+                !fieldSpans.some(span=>span.start===start && span.end===end && span.field.ruby.some(item=>
+                    item.start===first.start && item.end===last.end) && japaneseKanaEvidence.test(raw)))continue;
             if(sequential && sourceLine>=0 && (first.sourceLine<sourceLine-1 || first.sourceLine>sourceLine+48))continue;
             const ranges=getRanges(start,end);
+            if(profile && !haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(raw).key,normalizeSubtitleUnicode(ranges.map(range=>range.text).join(' ')).key))continue;
             seenSpans.add(spanKey);
             candidates.push({ranges,cost:0,text:ranges.map(range=>range.text).join('\n'),completeSpan});
             if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
+        }
+        // Match spelling or reading independently for each span, so a
+        // retained kanji can still anchor the cue even when both readings
+        // for that kanji differ. Consider aliases only at whole field edges.
+        if(profile?.referenceFields && !exactOnly && queryLength>=4){
+            const rawSurface=normalizeSubtitleUnicode(raw).key;
+            let cuePaths;
+            for(const span of fieldSpans){
+                const {start,end,sourceLine:line,part,readings}=span;
+                if(seenSpans.has(`${start}:${end}`) ||
+                    (after.length && start!==afterIndex) || (before.length && end!==beforeIndex) ||
+                    (sequential && sourceLine>=0 && (line<sourceLine-1 || line>sourceLine+48)) ||
+                    !endsAtSentenceBoundaries(offsets[start],offsets[end-1]))continue;
+                // The literal quantity channel guards all phonetic matches.
+                span.surface ??= normalizeSubtitleUnicode(part).key;
+                if(Math.max(span.surface.length,rawSurface.length)>300 || !haveSameSubtitleNumberKeys(rawSurface,span.surface))continue;
+                const hasAttachedRuby=span.field.ruby.some(item=>item.base===span.surface);
+                if(shortReading && rawSurface.length<4 &&
+                    !(hasAttachedRuby && japaneseKanaEvidence.test(raw)))continue;
+                cuePaths ||= buildSubtitleReadingPaths(raw,profile.cueReadingPaths?.get(raw) || profile.cueReadings.get(raw) || [],profile.fold);
+                span.paths ||= buildSubtitleReadingPaths(part,[...(readings || []),...(span.field.alternatives || [])],profile.fold);
+                if(!shareSubtitleReadingPath(cuePaths,span.paths))continue;
+                candidates.push({ranges:getRanges(start,end),cost:0,completeSpan:true});
+                if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
+            }
         }
         // When adjacent cues delimit one complete source span, a short ASR
         // reading error can be reviewed without searching other occurrences.
@@ -9238,6 +9442,28 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 // channel recognized as a quantity. Check that channel too.
                 if(haveSameSubtitleNumberKeys(normalizeSubtitleUnicode(raw).key,normalizeSubtitleUnicode(source).key))
                     candidates.push({ranges,cost:1,completeSpan});
+            }
+        }
+        // A short transcription error may coexist with a script change.
+        // Require a whole field, two reading anchors and independent literal
+        // context on both sides. This is location evidence, never equality.
+        if(profile && !exactOnly && !candidates.length && queryLength>=16){
+            const rawSurface=normalizeSubtitleUnicode(raw).key;
+            for(const span of fieldSpans){
+                const {start,end,sourceLine:line,key}=span,first=offsets[start],last=offsets[end-1];
+                if(Math.abs(key.length-query.length)>3 || (after.length && start!==afterIndex) || (before.length && end!==beforeIndex) ||
+                    !endsAtSentenceBoundaries(first,last) || (sequential && sourceLine>=0 && (line<sourceLine-1 || line>sourceLine+48)))continue;
+                if(!queries.some(value=>hasBoundedSubtitleReadingDifference(value,key,1,{minimumEdge:4,coverage:.85})))continue;
+                const ranges=getRanges(start,end);
+                const surface=normalizeSubtitleUnicode(ranges[0].text).key;
+                if(!haveSameSubtitleNumberKeys(rawSurface,surface))continue;
+                const rawChars=Array.from(rawSurface),refChars=Array.from(surface);
+                let head=0,tail=0;
+                while(head<Math.min(rawChars.length,refChars.length) && rawChars[head]===refChars[head])head++;
+                while(tail<Math.min(rawChars.length,refChars.length)-head && rawChars.at(-1-tail)===refChars.at(-1-tail))tail++;
+                if(Math.min(head,tail)<2 || head+tail<8)continue;
+                candidates.push({ranges,cost:1,completeSpan:true});
+                if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
             }
         }
         // Strong unchanged context can locate a long Unicode sentence even
@@ -9358,7 +9584,8 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(!differences || (differences.agreement<0.65 && !completeSpeech))return {reason:'insufficient_reading_context'};
             const reviewDifferences=differences.edits.map(edit=>({side:'difference',text:`${edit.from || '缺字'} → ${edit.to || '刪除'}`,signature:JSON.stringify(['reading-context',selected.ranges,edit]),edit}));
             return {text:raw,aligned:true,trusted:!reviewDifferences.length,changed:false,edits:[],ranges:selected.ranges,referenceText:reference,
-                alignmentMethod:'reading_context',reviewDifferences,boundaryOmissions:[]};
+                alignmentMethod:'reading_context',readingEvidence:profile.referenceFields && queryLength>=12 && selected.completeSpan && selected.cost===0 && selected.ranges.length===1
+                    ? 'whole_field' : null,reviewDifferences,boundaryOmissions:[]};
         }
         // Only exact normalized content can authorize display cleanup; never
         // borrow a word outside the matched span or convert a translation.
@@ -9440,7 +9667,10 @@ const createCompleteSubtitleReferenceSelector = entries => {
         const index=paragraph.sentences.findIndex(sentence=>sentence.end>start && sentence.start<=start);
         const lastIndex=paragraph.sentences.findIndex(sentence=>sentence.end>=end && sentence.start<end);
         if(index<0 || lastIndex<index)return null;
-        const sentenceStart=paragraph.sentences[index].start,sentenceEnd=paragraph.sentences[lastIndex].end;
+        let sentenceStart=paragraph.sentences[index].start;
+        const sentenceEnd=paragraph.sentences[lastIndex].end;
+        const marker=paragraph.text.slice(sentenceStart,start).match(referenceLessonMarker);
+        if(marker && /[◆◇●○▪■□▶►]/u.test(marker[0]))sentenceStart+=marker[0].length;
         const {text}=paragraph;
         if(!/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*$/u.test(text.slice(sentenceStart,sentenceEnd)))return null;
         const outside=/[\p{L}\p{M}\p{N}]/u;
@@ -10042,7 +10272,17 @@ const createSubtitleReferenceResolver = searchIndex => {
         }
         if(local.aligned && resolve(cue).aligned)return local;
         const origins=exactPositions(cue);
-        if(origins.length<2)return local;
+        if(origins.length<2){
+            // Teaching audio can skip many lines of unspoken explanation.
+            // A globally unique, complete reading match can recover beyond
+            // the sequential window, without guessing from a nearby line.
+            if(!local.aligned && options.sequential && searchIndex.readingProfile){
+                const global=resolve(cue),start=global.ranges[0];
+                if(global.aligned && global.readingEvidence==='whole_field' &&
+                    start.sourceLine>options.sourceLine+48)return global;
+            }
+            return local;
+        }
 
         // Seek independently of the former playhead. Walk adjacent cues on
         // both sides; a repeated neighbour can lead to a distinctive one.
@@ -11290,6 +11530,8 @@ const MarkdownView = ({
     React.useLayoutEffect(() => { knowledgeTermClickRef.current = onKnowledgeTermClick; }, [onKnowledgeTermClick]);
 
     const rubySourceLines=useMemo(()=>String(furiganaSettings?.document?.text || '').split('\n'),[furiganaSettings?.document]);
+    const rubySourceFields=useMemo(()=>furiganaSettings?.enabled && furiganaSettings.document
+        ? getJapaneseDocumentFields(furiganaSettings.document) : null,[furiganaSettings]);
     const knowledgeSourceLines=useMemo(()=>sourceContent.split('\n'),[sourceContent]);
 
     const buildKnowledgeLinkedNodes = (text, keyPrefix = "mdk", sourceLine = -1, rubyContext = text, rubyOffset = 0) => {
@@ -11299,10 +11541,29 @@ const MarkdownView = ({
         // same-text occurrence elsewhere (e.g. a plain colophon title).
         const documentLine=rubySourceLines[sourceLine];
         const sourceLineText=knowledgeSourceLines[sourceLine];
-        const rubyRanges=Number.isInteger(sourceLine) && sourceLine>=0 && documentLine===sourceLineText
-            ? [{sourceLine,start:0,end:documentLine.length,text:documentLine}] : null;
-        const withRuby=(value,offset=0)=>(furiganaSettings?.enabled?<FuriganaView text={value} settings={furiganaSettings}
-            referenceRanges={rubyRanges} contextText={rubyContext} contextOffset={rubyOffset+offset} />:value);
+        const withRuby=(value,offset=0)=>{
+            if(!furiganaSettings?.enabled)return value;
+            if(documentLine!==sourceLineText || documentLine===undefined)
+                return japaneseKanaEvidence.test(rubyContext) ? <FuriganaView text={value} settings={furiganaSettings}
+                    contextText={rubyContext} contextOffset={rubyOffset+offset} /> : value;
+            const contextAt=documentLine===rubyContext ? 0 : documentLine.indexOf(rubyContext);
+            if(contextAt<0)return value;
+            const start=contextAt+rubyOffset+offset,end=start+value.length,nodes=[];
+            let cursor=start;
+            for(const field of rubySourceFields?.[sourceLine] || []){
+                const from=Math.max(field.start,start),to=Math.min(field.end,end);
+                if(from>=to)continue;
+                if(from>cursor)nodes.push(value.slice(cursor-start,from-start));
+                const contextText=documentLine.slice(field.start,field.end);
+                nodes.push(<FuriganaView key={field.start} text={value.slice(from-start,to-start)} settings={furiganaSettings}
+                    referenceRanges={[{sourceLine,start:field.start,end:field.end,text:contextText}]}
+                    contextText={contextText} contextOffset={from-field.start} />);
+                cursor=to;
+            }
+            if(!nodes.length)return value;
+            if(cursor<end)nodes.push(value.slice(cursor-start));
+            return nodes;
+        };
         if (!enableKnowledgeTermLinks) return withRuby(source);
         if (!Array.isArray(knowledgeTermEntries) || knowledgeTermEntries.length === 0) return withRuby(source);
         if (typeof onKnowledgeTermClick !== "function") return withRuby(source);
@@ -24177,20 +24438,22 @@ ${userQ}`;
     useEffect(()=>{
         let live=true;
         const cue=subtitles[currentIndex];
-        if(topPanelMode!=='document' || isVideoMasked || !cue || !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(cue.text) || !embeddedKnowledgeText || embeddedKnowledgeLoading || embeddedKnowledgeError)return;
+        if(topPanelMode!=='document' || isVideoMasked || !cue || !embeddedKnowledgeText || embeddedKnowledgeLoading || embeddedKnowledgeError)return;
+        const hasJapaneseSpeech=japaneseKanaEvidence.test(cue.text) || (/^ja(?:-|$)/i.test(trackLanguage) && /\p{Script=Han}/u.test(cue.text));
+        if(!hasJapaneseSpeech)return;
         if(subtitleLiteralResolver.resolveInTimeline(subtitles,currentIndex).aligned)return;
         if(subtitleReadingCache.current.document!==embeddedRubyDocument)subtitleReadingCache.current={document:embeddedRubyDocument,profiles:new Map()};
         const cache=subtitleReadingCache.current.profiles;
         if(cache.has(subtitleReadingKey)){setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile:cache.get(subtitleReadingKey)});return;}
         setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,pending:true});
-        loadJapaneseTokenizer().then(tokenizer=>prepareSubtitleReadingProfile(embeddedKnowledgeAlignmentIndex,embeddedRubyDocument,subtitleReadingCues,tokenizer,
+        loadJapaneseTokenizer().catch(()=>null).then(tokenizer=>prepareSubtitleReadingProfile(embeddedKnowledgeAlignmentIndex,embeddedRubyDocument,subtitleReadingCues,tokenizer,
             embeddedKnowledgePlaybackProgressRef.current.documentText===embeddedKnowledgeText?embeddedKnowledgePlaybackProgressRef.current.maxSourceLine:-1)).then(profile=>{
                 if(!live)return;
                 if(cache.size>=8)cache.delete(cache.keys().next().value);cache.set(subtitleReadingKey,profile);
                 setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile});
             }).catch(()=>{if(live)setSubtitleReadingState({document:embeddedRubyDocument,key:subtitleReadingKey,profile:null});});
         return ()=>{live=false;};
-    },[subtitleLiteralResolver,subtitleReadingKey,subtitles,currentIndex,embeddedRubyDocument,topPanelMode,isVideoMasked,embeddedKnowledgeLoading,embeddedKnowledgeError]);
+    },[subtitleLiteralResolver,subtitleReadingKey,subtitles,currentIndex,embeddedRubyDocument,topPanelMode,isVideoMasked,embeddedKnowledgeLoading,embeddedKnowledgeError,trackLanguage]);
     const subtitleReferenceResolver = useMemo(() => subtitleReadingState?.document===embeddedRubyDocument && subtitleReadingState.key===subtitleReadingKey && subtitleReadingState.profile
         ? createSubtitleReferenceResolver({...embeddedKnowledgeAlignmentIndex,readingProfile:subtitleReadingState.profile}) : subtitleLiteralResolver,
     [subtitleLiteralResolver,subtitleReadingState,embeddedRubyDocument,subtitleReadingKey,embeddedKnowledgeAlignmentIndex]);

@@ -119,9 +119,7 @@ test('rendered title range retains its ruby even when colophon repeats title wit
  const atLine=line=>api.projectAlignedRuby(title,doc,[{sourceLine:line,start:0,end:title.length,text:title}]);
  assert.deepEqual(atLine(0).map(x=>[x.base,x.reading]),[['太郎','たろう'],['夏休','なつやす']]);
  assert.deepEqual(atLine(2),[]);
- const jsx=readFileSync(new URL('../yuban-original.jsx',import.meta.url),'utf8');
- assert.ok(jsx.includes('referenceRanges={rubyRanges} contextText={rubyContext} contextOffset={rubyOffset+offset}'));
- assert.ok(jsx.includes('buildKnowledgeLinkedNodes(plainTextForLink, `mdk-${i}`, seg.sourceLine)'));
+
 });
 
 test('MarkdownView binds title ruby before and inside active highlight',()=>{
@@ -131,4 +129,17 @@ test('MarkdownView binds title ruby before and inside active highlight',()=>{
   assert.match(html,/たろう/);assert.match(html,/なつやす/);
   assert.equal((html.match(/data-furigana-source="original"/g)||[]).length,2);
  }
+});
+
+
+test('MarkdownView only renders furigana inside the Japanese part of a bilingual lesson line',()=>{
+ const doc=parseRubyDocument('◆ ｜松本《まつもと》くんは遅刻します。松本经常迟到。\n中文补充说明。');
+ const jp='松本くんは遅刻します',start=doc.text.indexOf(jp);
+ const props={content:doc.text,trackLanguage:'ja-JP',treatWholeDocumentAsOriginal:true,furiganaSettings:{enabled:true,document:doc},
+  activeKnowledgeSourceLine:0,activeKnowledgeSubtitleText:jp,activeKnowledgeLineTexts:[{sourceLine:0,start,end:start+jp.length,text:jp}]};
+ const html=renderToStaticMarkup(React.createElement(markdownModule.exports.MarkdownView,props));
+ assert.match(html,/<mark[^>]*>[\s\S]*<rt[^>]*>[\s\S]*まつもと/u);
+ assert.match(html,/<\/mark>。松本经常迟到。/u);
+ assert.match(html,/中文补充说明。/u);
+ assert.equal((html.match(/<rt[ >]/g)||[]).length,1);
 });

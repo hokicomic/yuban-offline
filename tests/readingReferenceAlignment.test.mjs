@@ -16,7 +16,7 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const marker=source.split('\n').find(line=>line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
  const sentence=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='));
  const helpers=source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
- const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
+ const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({getJapaneseDocumentFields,prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
  const timelineCode=source.slice(source.indexOf('    const referenceTimedSubtitles = useMemo'),source.indexOf('    const previousPracticeSubtitlesRef'));
  const practiceTimeline=(cues,index,smart=cues,enabled=true,correction=true)=>vm.runInNewContext(timelineCode+'\nsubtitles',{
   useMemo:fn=>fn(),rawSubtitles:cues,practiceReferenceIndex:index,subtitleSegments:smart,useReferenceSentences:enabled,
@@ -28,6 +28,75 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],tokenizer);
   return {document,index,cue,profile,resolver:api.createSubtitleReferenceResolver({...index,readingProfile:profile})};
  };
+ test('bilingual textbook highlights the spoken Japanese example, preserving timing and reviewable differences: '+file,async()=>{
+  const ref='001 あいかわらず……〔……相変わらず……〕\n照常；仍旧；依然\n◆ ｜彼《かれ》の仕事は相変わらず忙しい。 他的工作依旧忙碌。\n◆ ｜松本《まつもと》くんは｜相変《あいか》わらず｜遅刻《ちこく》ばかりする。松本还是老样子，老是迟到。\n◆ 彼は相変わらず日本に住んでいる。 他依然住在日本。';
+  const {document,index,cue,profile,resolver}=await setup(ref,'松本くうはあいかわらず遅刻ばかりする');
+  const raw=cue.text,line=document.text.split('\n')[4], fields=api.getJapaneseDocumentFields(document);
+  assert.equal(fields[2].length,0,'the translation-only line has no Japanese reading field');
+  assert.deepEqual(Array.from(fields[4],field=>line.slice(field.start,field.end)),['◆ 松本くんは相変わらず遅刻ばかりする。']);
+  const projection=resolver.resolveInTimeline([cue],0);
+  assert.equal(projection.aligned,true,JSON.stringify(projection));
+  assert.equal(projection.trusted,false);
+  assert.equal(projection.ranges[0].start,line.indexOf('松本'));
+  assert.equal(projection.ranges[0].text,'松本くんは相変わらず遅刻ばかりする');
+  const preferred=api.applySubtitleReferencePreference(projection);
+  assert.equal(preferred.text,'松本くんは相変わらず遅刻ばかりする。');
+  assert.equal(preferred.reviewDifferences.length,2);
+  assert.equal(api.applySubtitleReferencePreference(projection,null,new Set(preferred.reviewDifferences.map(item=>item.signature))).text,raw);
+  assert.equal(resolver.completeReference(projection).text,preferred.text);
+  for(const enabled of [true,false])assert.equal(practiceTimeline([cue],index,[cue],enabled)[0],cue);
+  assert.deepEqual([cue.start,cue.end,cue.text],[2,45,raw]);
+  assert.equal(profile.referenceReadings.get(4).some(item=>item.start>line.indexOf('。')),false);
+ });
+ test('publisher readings and offline dictionary support both directions and mixed spelling per field: '+file,async()=>{
+  for(const [reference,raw] of [
+   ['◆ ｜初雪《はつゆき》がふりました。 初雪下了。','はつゆきがふりました'],
+   ['◆ しんかんせんでとうきょうにいきます。乘新干线去东京。','新幹線で東京に行きます'],
+   ['◆ ｜今日《こんにち》は はじめての｜訪問《ほうもん》です。今天是第一次拜访。','今日は初めてのほうもんです'],
+   ['◆ ｜雪《ゆき》が降りました。下雪了。','ゆきがふりました'],
+   ['◆ じかんがあります。还有时间。','時間があります'],
+   ['◆ ｜図書館《としょかん》。图书馆。','としょかん'],
+   ['◆ ｜犬《いぬ》。狗。','いぬ']
+  ]){
+   const {cue,resolver}=await setup(reference,raw),result=resolver.resolve(cue);
+   assert.equal(result.aligned,true,JSON.stringify({reference,raw,result}));assert.equal(result.trusted,false);
+   assert.equal(result.ranges.length,1);
+   assert.ok(!/[◆。]/u.test(result.ranges[0].text));
+   assert.equal(result.referenceText,reference.slice(2,reference.indexOf('。')+1).replace(/｜([^《]+)《[^》]+》/gu,'$1'));
+  }
+  const {document,index,cue}=await setup('｜挨拶《あいさつ》をします。 给人打招呼。','あいさつをします');
+  const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],null);
+  assert.equal(api.createSubtitleReferenceResolver({...index,readingProfile:profile}).resolve(cue).aligned,true);
+ });
+ test('sparse bilingual textbooks find phonetic candidates across unspoken pages and keep repeats ambiguous: '+file,async()=>{
+  const filler='这是一段只有中文的教材说明，并且不会出现在原音字幕里。'.repeat(4)+'\n';
+  const target='◆ しんかんせんでとうきょうにいきます。 乘坐新干线去东京。';
+  const cue={text:'新幹線で東京に行きます',start:73,end:79};
+  for(const duplicate of [false,true]){
+   const doc=ruby.parseRubyDocument('[原文]\n'+(duplicate?target+'\n':'')+filler.repeat(700)+target);
+   const index=api.buildKnowledgeOriginalSearchIndex(doc.text);
+   const profile=await api.prepareSubtitleReadingProfile(index,doc,[cue],tokenizer,1);
+   const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+   const result=resolver.resolve(cue);
+   assert.equal(result.aligned,duplicate?undefined:true,JSON.stringify(result));
+   if(duplicate)assert.equal(result.reason,'ambiguous');
+   else {
+    assert.equal(result.ranges[0].sourceLine,701);
+    assert.equal(resolver.resolveInTimeline([cue],0,{sourceLine:1,sequential:true}).ranges[0].sourceLine,701);
+   }
+  }
+ });
+ test('reading evidence never turns translation, a changed number, or negation into a match: '+file,async()=>{
+  for(const [reference,raw] of [
+   ['◆ だいがくにいきます。 我去大学。','わたしはだいがくへいきます'],
+   ['◆ だいがくに2かいいきます。 去大学两次。','大学に3回行きます'],
+   ['◆ あしたは学校にいきません。明天不去学校。','明日は学校に行きます'],
+   ['◆ しんかんせんでとうきょうにいきます。 乘新干线去东京。\n◆ まどのそとをみます。 看窗外。','新幹線で東京に行きます窓の外を見ます']
+  ]){
+   const {cue,resolver}=await setup(reference,raw);
+   assert.notEqual(resolver.resolve(cue).aligned,true,reference);
+  }
+ });
  test('verified adjacent cues locate a short imperfect reading and keep the original playback bounds: '+file,async()=>{
   const ref='｜今《いま》は くつを はきます。\n\n｜昔《むかし》は わらじを はきました。\n\n｜今《いま》は　｜学校《がっこう》で　｜勉強《べんきょう》します。';
   const document=ruby.parseRubyDocument('[原文]\n'+ref),index=api.buildKnowledgeOriginalSearchIndex(document.text);
