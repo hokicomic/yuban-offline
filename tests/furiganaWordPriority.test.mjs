@@ -6,8 +6,15 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 const require=createRequire(import.meta.url);
 const api=await import('data:text/javascript;base64,'+Buffer.from(readFileSync(new URL('../furigana.js',import.meta.url),'utf8')).toString('base64'));
-const {enrich,lookup}=vm.runInNewContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+
- '\n({enrich:enrichJapaneseReadingTokens,lookup:lookupJapaneseReadings})', {importScripts(){},self:{},URL});
+const worker=vm.createContext({self:{},URL});
+let kanjiDataLoads=0;
+worker.importScripts=path=>{
+ if(path!=='./assets/kuromoji/kanji-readings-17.0.0.js')return;
+ kanjiDataLoads++;
+ vm.runInContext(readFileSync(new URL('../'+path,import.meta.url),'utf8'),worker);
+};
+const {enrich,lookup,editorLookup}=vm.runInContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+
+ '\n({enrich:enrichJapaneseReadingTokens,lookup:lookupJapaneseReadings,editorLookup:lookupEditorReadings})',worker);
 const dictionary=await new Promise((resolve,reject)=>require('kuromoji').builder({dicPath:fileURLToPath(new URL('../assets/kuromoji/dict/',import.meta.url))}).build((e,t)=>e?reject(e):resolve(t)));
 const analyze=text=>{const tokens=enrich(text,dictionary);return {tokenize:()=>tokens};};
 const readings=(text,raw='',overrides={})=>api.buildFuriganaReadings(text,api.parseRubyDocument(raw),analyze(text),overrides);
@@ -17,6 +24,16 @@ test('the offline trie returns exact dictionary readings including one-kanji ent
  assert.ok(values.includes('ヒ'));
  assert.equal(new Set(values).size,values.length);
  assert.deepEqual(Array.from(lookup('日🐻',dictionary)),[]);
+});
+test('the supplemental kanji data fills missing editor candidates without changing automatic readings',()=>{
+ assert.deepEqual(Array.from(editorLookup('数日',dictionary)),[]);
+ assert.equal(kanjiDataLoads,0);
+ assert.ok(!Array.from(lookup('日',dictionary)).includes('ジツ'));
+ assert.ok(Array.from(editorLookup('数',dictionary)).includes('スウ'));
+ assert.ok(Array.from(editorLookup('日',dictionary)).includes('ジツ'));
+ assert.ok(Array.from(editorLookup('日',dictionary)).includes('ヒ'));
+ assert.equal(kanjiDataLoads,1);
+ assert.ok(!readings('これは1月の最初の数日のことです。').some(item=>['数','日','数日'].includes(item.base)));
 });
 test('今日 receives its full contextual dictionary reading instead of imported 今 and 日 ruby',()=>{
  const doc=api.parseRubyDocument('｜今《いま》もテントです。26｜日《にち》になりました。');

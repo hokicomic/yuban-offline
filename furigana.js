@@ -220,7 +220,7 @@ export function loadJapaneseTokenizer() {
   if(location.protocol!=='file:' && navigator.serviceWorker) {
    try {const registration=await navigator.serviceWorker.register('./furigana-sw.js');await new Promise(resolve=>{if(registration.active)return resolve();const timer=setTimeout(resolve,10000);const worker=registration.installing || registration.waiting;if(!worker){clearTimeout(timer);return resolve();}worker.addEventListener('statechange',()=>{if(worker.state==='activated' || worker.state==='redundant'){clearTimeout(timer);resolve();}});});}catch(_){}
   }
-  const worker=new Worker(new URL('./furigana-worker.js?v=reading-candidates-1',document.baseURI).href);
+  const worker=new Worker(new URL('./furigana-worker.js?v=reading-candidates-2',document.baseURI).href);
   let nextId=0;const pending=new Map();
   const fail=error=>{for(const task of pending.values()){clearTimeout(task.timer);task.reject(error);}pending.clear();worker.terminate();tokenizerPromise=null;};
   worker.onerror=()=>fail(Error('離線字典工作程序載入失敗；原文讀音仍可使用'));

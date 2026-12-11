@@ -73,13 +73,24 @@ const lookupJapaneseReadings=(surface,analyzer)=>{
  }
  return [...readings];
 };
+// Supplement exact single-character results for the editor only.
+function lookupEditorReadings(surface, analyzer) {
+ const readings = lookupJapaneseReadings(surface, analyzer);
+ if (!/^\p{Script=Han}$/u.test(surface)) return readings;
+ if (!self.yubanKanjiReadings) {
+  try { importScripts('./assets/kuromoji/kanji-readings-17.0.0.js'); }
+  catch (_) { return readings; }
+ }
+ const extra = self.yubanKanjiReadings?.[surface]?.split(' ') || [];
+ return [...new Set([...readings, ...extra])];
+}
 self.onmessage=async event=>{
  const {id,text,lookup}=event.data;
  try {
   if(!loading)loading=new Promise((resolve,reject)=>kuromoji.builder({dicPath:new URL('./assets/kuromoji/dict/',self.location.href).pathname}).build((error,value)=>error?reject(error):resolve(value)));
   tokenizer=await loading;
   if(text===null){postMessage({id,ready:true});return;}
-  if(lookup){postMessage({id,readings:lookupJapaneseReadings(text,tokenizer)});return;}
+  if(lookup){postMessage({id,readings:lookupEditorReadings(text,tokenizer)});return;}
   if(!cache.has(text)){
    const tokens=enrichJapaneseReadingTokens(text,tokenizer);
    if(cache.size>=256)cache.delete(cache.keys().next().value);cache.set(text,tokens);

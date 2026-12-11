@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const compiled=await build({entryPoints:[fileURLToPath(new URL('../FuriganaView.jsx',import.meta.url))],bundle:true,write:false,format:'cjs',platform:'node',packages:'external'});
-function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexedDB,notificationFails=false}={}){
+function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexedDB,notificationFails=false,text='日本人',originalReading='にっぽんじん'}={}){
  const slots=[],effects=[],bus=new EventTarget();bus.innerWidth=390;
  if(notificationFails)bus.dispatchEvent=()=>{throw Error("Notification failed");};
  let cursor=0,dirty=false;
@@ -17,14 +17,19 @@ function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexed
  const module={exports:{}};
  class DictionaryWorker {
   postMessage({id,text,lookup}){
-   const readings=text==='日本人'?['ニホンジン','にほんじん','ニッポンジン','*']:[];
+   const readings={
+    日本人:['ニホンジン','にほんじん','ニッポンジン','*'],
+    数:['スウ','カズ'],
+    日:['ヒ','ニチ','ジツ'],
+   }[text] || [];
    queueMicrotask(()=>this.onmessage({data:lookup?{id,readings}:{id,tokens:[]}}));
   }
  }
  new Function('require','module','exports','localStorage','window','Worker','location','document','indexedDB',compiled.outputFiles[0].text)(
   name=>name==='react'?react:require(name),module,module.exports,{getItem:key=>storage.get(key),setItem:(key,value)=>{if(blockLocalStorage)throw new DOMException('Storage full','QuotaExceededError');storage.set(key,value);}},bus,
   DictionaryWorker,{protocol:'file:'},{baseURI:'file:///yuban/index.html'},indexedDB);
- const text='日本人',props={text,hidden,settings:{enabled:true,document:{text,annotations:[{start:0,end:3,base:text,reading:'にっぽんじん',source:'original'}]}}};
+ const annotations=originalReading?[{start:0,end:text.length,base:text,reading:originalReading,source:'original'}]:[];
+ const props={text,hidden,settings:{enabled:true,document:{text,annotations}}};
  let tree;
  const render=()=>{for(let n=0;n<8;n++){cursor=0;dirty=false;tree=module.exports.FuriganaView(props);for(const fn of effects.splice(0))fn();if(!dirty)break;}return tree;};
  const nodes=(node=tree)=>node&&typeof node==='object'?[node,...(node.props?.children||[]).flatMap(child=>nodes(child))]:[];
@@ -62,6 +67,29 @@ test('dictionary candidates can be selected and manual input stays available',as
  assert.equal(h.input(),undefined);assert.match([...h.storage.values()][0],/にほんじん/);
  h.open();h.change('にほんのひと');h.key('Enter');
  assert.match([...h.storage.values()][0],/にほんのひと/);
+});
+test('unknown compounds let learners choose each kanji reading and save the combination without typing',async()=>{
+ const options={text:'数日',originalReading:''};
+ const h=harness(options);
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ await flush();h.render();
+ h.open();await flush();h.render();
+ assert.equal(h.input().props.value,'');
+ const pick=(label)=>h.click(h.find(n=>n.props['aria-label']===label));
+ pick('第 2 字 日 選 じつ');
+ assert.equal(h.input().props.value,'');
+ assert.equal(h.storage.size,0);
+ pick('第 1 字 数 選 すう');
+ assert.equal(h.input().props.value,'すうじつ');
+ pick('第 2 字 日 選 にち');
+ assert.equal(h.input().props.value,'すうにち');
+ pick('第 2 字 日 選 じつ');
+ h.click(h.find(n=>n.type==='button' && n.props.children.includes('保存')));
+ assert.equal(h.input(),undefined);
+ assert.equal(h.find(n=>n.props['data-furigana-reading']!==undefined).props.children[0],'すうじつ');
+ const reopened=harness({...options,storage:h.storage});
+ await flush();reopened.render();
+ assert.equal(reopened.find(n=>n.props['data-furigana-reading']!==undefined).props.children[0],'すうじつ');
 });
 test('one-click readings survive a full localStorage and are restored from IndexedDB after reopening',async()=>{
  const records=new Map(),indexedDB={open(){

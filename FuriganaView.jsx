@@ -168,15 +168,33 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
  const localOverrides=useMemo(()=>documentOffset===null?overrides:Object.fromEntries(Object.entries(overrides).map(([key,value])=>{const colon=key.indexOf(':');return [(Number(key.slice(0,colon))-documentOffset)+key.slice(colon),value];})),[overrides,documentOffset]);
  const readings=useMemo(()=>buildFuriganaReadings(source,documentData,tokenizer,localOverrides),[source,documentData,tokenizer,localOverrides]);
  const [dictionaryCandidates,setDictionaryCandidates]=useState(null);
+ const [characterChoices,setCharacterChoices]=useState([]);
  useEffect(()=>{
   if(!editing)return;
   let cancelled=false;
-  loadJapaneseTokenizer().then(dictionary=>dictionary.lookupReadings(editing.base))
-   .then(readings=>{if(!cancelled)setDictionaryCandidates({item:editing,readings});})
-   .catch(()=>{if(!cancelled)setDictionaryCandidates({item:editing,error:true});});
+  loadJapaneseTokenizer().then(async dictionary=>{
+   const readings=await dictionary.lookupReadings(editing.base);
+   if(cancelled)return;
+   const characters=!readings.length && /^\p{Script=Han}{2,}$/u.test(editing.base)?Array.from(editing.base):[];
+   const byCharacter=new Map([...new Set(characters)].map(base=>[base,dictionary.lookupReadings(base)]));
+   const parts=await Promise.all(characters.map(async base=>({base,readings:await byCharacter.get(base)})));
+   if(!cancelled)setDictionaryCandidates({item:editing,readings,parts});
+  }).catch(()=>{if(!cancelled)setDictionaryCandidates({item:editing,error:true});});
   return ()=>{cancelled=true;};
  },[editing]);
- const edit=item=>{setDictionaryCandidates(null);editingRef.current=item;composingEdit.current=false;setEditing(item);setEditValue(item.reading || '');};
+ const edit=item=>{
+  setDictionaryCandidates(null);
+  setCharacterChoices([]);
+  editingRef.current=item;
+  composingEdit.current=false;
+  setEditing(item);
+  setEditValue(item.reading || '');
+ };
+ const chooseCharacter=(index,reading)=>{
+  const next=Array.from(dictionaryCandidates.parts,(_,at)=>at===index?reading:characterChoices[at] || '');
+  setCharacterChoices(next);
+  if(next.every(Boolean))setEditValue(next.join(''));
+ };
  const cancelEdit=()=>{editingRef.current=null;setEditing(null);setError('');};
  const saveEdit=(value=editValue)=>{
   const item=editingRef.current;if(!item)return;
@@ -213,17 +231,27 @@ export const FuriganaView = ({text,settings,hidden=false,contextText=null,contex
   if(event.key==='Enter' && event.target.tagName==='INPUT'){event.preventDefault();saveEdit(event.target.value);}
  }}>
   <input aria-label={`更正${item.base}讀音`} data-furigana-edit-input autoFocus value={editValue} onFocus={event=>{event.currentTarget.select();setEditorSide(window.innerWidth-event.currentTarget.getBoundingClientRect().left<180?'right':'left');}}
-   onChange={event=>setEditValue(event.target.value)} onCompositionStart={()=>{composingEdit.current=true;}} onCompositionEnd={()=>{composingEdit.current=false;}}
+   onChange={event=>{setCharacterChoices([]);setEditValue(event.target.value);}} onCompositionStart={()=>{composingEdit.current=true;}} onCompositionEnd={()=>{composingEdit.current=false;}}
    onBlur={event=>{if(!composingEdit.current && !event.currentTarget.parentElement?.contains(event.relatedTarget))saveEdit(event.currentTarget.value);}}
    style={{font:'inherit',lineHeight:1.15,width:`${Math.max(3,Array.from(editValue).length+1)}em`,maxWidth:'70vw',padding:'0 0.15em',border:'1px solid #60a5fa',borderRadius:3,background:'#eff6ff',color:'#0f172a'}}/>
   <span role="group" aria-label="讀音編輯操作" style={{position:'absolute',top:'100%',left:editorSide==='left'?0:undefined,right:editorSide==='right'?0:undefined,display:'flex',flexWrap:'wrap',gap:6,width:'max-content',maxWidth:'min(20rem, calc(100vw - 24px))',padding:4,whiteSpace:'nowrap',fontSize:12,lineHeight:1.3,background:'white',border:'1px solid #93c5fd',borderRadius:4,zIndex:90,boxShadow:'0 2px 5px #0002'}} onPointerDown={event=>event.preventDefault()}>
    <span role="group" aria-label="離線字典候選" style={{display:'flex',flexWrap:'wrap',gap:6,whiteSpace:'normal',maxHeight:'30vh',overflowY:'auto',flexBasis:'100%'}}>
     {dictionaryCandidates?.item!==editing ? <span role="status">查詢讀音中…</span> :
      dictionaryCandidates.error ? <span role="status">離線字典暫時無法使用，可自行輸入</span> :
-     !dictionaryCandidates.readings.length ? <span role="status">字典未收錄，可自行輸入</span> :
-     dictionaryCandidates.readings.map(reading=><button type="button" key={reading} lang="ja"
+     dictionaryCandidates.readings.length ? dictionaryCandidates.readings.map(reading=><button type="button" key={reading} lang="ja"
       aria-label={`採用讀音 ${reading}`} style={{border:'1px solid #93c5fd',borderRadius:3,padding:'0.15em 0.5em',background:'#eff6ff'}}
-      onClick={()=>saveEdit(reading)}>{reading}</button>)}
+      onClick={()=>saveEdit(reading)}>{reading}</button>) :
+     dictionaryCandidates.parts.some(part=>part.readings.length) ? <>
+      <span role="status" style={{flexBasis:'100%'}}>整詞未收錄。可逐字選讀音後保存。</span>
+      {dictionaryCandidates.parts.map(({base,readings},index)=><span key={index} role="group"
+       aria-label={`第 ${index+1} 字 ${base} 的讀音`} style={{display:'flex',flexWrap:'wrap',alignItems:'center',gap:4,flexBasis:'100%'}}>
+       <b lang="ja">{base}</b>
+       {readings.length?readings.map(reading=><button type="button" key={reading} lang="ja"
+        aria-label={`第 ${index+1} 字 ${base} 選 ${reading}`} aria-pressed={characterChoices[index]===reading}
+        style={{border:'1px solid #93c5fd',borderRadius:3,padding:'0.15em 0.5em',background:characterChoices[index]===reading?'#bfdbfe':'#eff6ff'}}
+        onClick={()=>chooseCharacter(index,reading)}>{reading}</button>):<span>此字無候選，可自行輸入整詞</span>}
+      </span>)}
+     </> : <span role="status">字典未收錄，可自行輸入</span>}
    </span>
    <button type="button" onClick={()=>saveEdit()}>保存</button><button type="button" onClick={()=>saveEdit('')}>恢復來源</button><button type="button" onClick={cancelEdit}>取消</button>
    {error && <span role="status" style={{whiteSpace:'normal',minWidth:80,maxWidth:160}}>{error}</span>}
