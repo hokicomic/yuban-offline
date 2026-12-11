@@ -1132,7 +1132,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.391 · bilingual-textbook-alignment";
+const APP_VERSION = "v5.392 · stable-textbook-alignment";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -9109,6 +9109,25 @@ const getJapaneseCueReadingKeys = (text,spans,readings,fold) => {
     return keys.slice(1);
 };
 const referenceLessonMarker = /^[\s◆◇●○▪■□▶►]+/u;
+// A numbered template may give the same headword twice, in two scripts.
+// Index its written forms separately and keep their original offsets.
+const getNumberedReferenceTemplate = ({raw,sourceLine}) => {
+    const label=raw.match(/^\s*\p{Nd}{1,6}(?:\s+|[.)、：:]\s*)/u);
+    if(!label)return [];
+    const body=raw.slice(label[0].length);
+    const aliases=body.match(/(?:〔([^〔〕]+)〕|\[([^\[\]]+)\]|［([^［］]+)］|（([^（）]+)）|\(([^()]+)\))\s*$/u);
+    const slots=/(?:…+|\.{3,})/u;
+    // Require visible template slots to distinguish these from numbered prose.
+    if(!slots.test(body) || /\p{Sentence_Terminal}/u.test(body.replace(/\.{3,}/gu,'')))return [];
+    const parts=[{value:aliases?body.slice(0,aliases.index):body,offset:label[0].length}];
+    if(aliases)parts.push({value:aliases.slice(1).find(Boolean),offset:label[0].length+aliases.index+1});
+    return parts.flatMap(({value,offset})=>{
+        const {key,units}=normalizeSubtitleUnicode(value);
+        if(!key || !/\p{L}/u.test(key))return [];
+        const start=offset+units[0].start,end=offset+units.at(-1).end;
+        return [{key,range:{sourceLine,start,end,text:raw.slice(start,end)}}];
+    });
+};
 const japaneseKanaEvidence = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const foldJapaneseSubtitleReading = value => value.normalize('NFKC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60));
 const japaneseDocumentFields = new WeakMap();
@@ -9147,7 +9166,7 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
     for(const cue of cues){
         const raw=cue?.text || '';
         if(!raw || cueReadings.has(raw) || raw.length>3000)continue;
-        const tokens=tokenizer ? await tokenizer.tokenize(raw) : [];
+        const tokens=tokenizer ? await tokenizer.tokenize(raw).catch(()=>[]) : [];
         const readings=addJapaneseIterationEvidence(raw,buildFuriganaReadings(raw,{text:'',annotations:[],libraryAnnotations:document.annotations},{tokenize:()=>tokens}));
         cueReadings.set(raw,readings);
         const spans=getJapaneseDictionaryReadingAlternatives(raw,tokens,readings,fold);
@@ -9158,7 +9177,7 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
         searchKeys.add(normalizeSubtitleReading(raw,readings,fold).key);
         for(const key of alternatives.slice(0,8))searchKeys.add(key);
     }
-    let entries=index.entries || [];
+    let entries=index.entries || [],useReferenceDictionary=Boolean(tokenizer);
     const large=entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000;
     if(large){
         let cached=japaneseReferenceSearchCache.get(index);
@@ -9196,10 +9215,37 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
                 })){candidates.add(i);break;}
             }
         });
-        const neighbours=new Set();
-        for(const i of candidates)for(let j=Math.max(0,i-2);j<=Math.min(entries.length-1,i+2);j++)neighbours.add(j);
-        entries=entries.filter((_,i)=>neighbours.has(i));
-        if(entries.reduce((sum,entry)=>sum+entry.raw.length,0)>60000)return null;
+        const includeNeighbours=centres=>{
+            const neighbours=new Set();
+            for(const i of centres)for(let j=Math.max(0,i-2);j<=Math.min(entries.length-1,i+2);j++)neighbours.add(j);
+            return entries.filter((_,i)=>neighbours.has(i));
+        };
+        const size=rows=>rows.reduce((sum,entry)=>sum+entry.raw.length,0);
+        const shortlist=includeNeighbours(candidates);
+        if(size(shortlist)<=60000)entries=shortlist;
+        else {
+            // Common conjugations and headwords can fill the entire shortlist.
+            // For expensive dictionary work, require coverage of a substantial
+            // part of one cue instead of grams pooled from different cues.
+            const gramsOf=key=>{
+                const chars=Array.from(key);
+                return new Set(Array.from({length:Math.max(0,chars.length-2)},(_,i)=>chars.slice(i,i+3).join('')));
+            };
+            const queryEvidence=[...searchKeys].map(key=>({key,grams:gramsOf(key)}));
+            const stronger=[...candidates].filter(i=>sourceLine>=0 && Math.abs(entries[i].sourceLine-sourceLine)<=8 || cached.keys[i].some(key=>{
+                const grams=gramsOf(key);
+                return queryEvidence.some(query=>{
+                    if(key===query.key)return true;
+                    if(Math.min(key.length,query.key.length)<Math.max(key.length,query.key.length)*.5 || query.grams.size<3)return false;
+                    let shared=0;
+                    for(const gram of query.grams)if(grams.has(gram))shared++;
+                    return shared>=3 && shared>=query.grams.size*.5;
+                });
+            }));
+            const targeted=includeNeighbours(stronger);
+            if(targeted.length && size(targeted)<=60000)entries=targeted;
+            else {entries=shortlist;useReferenceDictionary=false;}
+        }
     }
     if(!entries.length)return null;
     const annotations=[],rows=[],referenceFields=new Map();let text='';
@@ -9214,10 +9260,10 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
         }
     }
     if(!rows.length)return null;
-    const tokens=tokenizer ? await tokenizer.tokenize(text) : [];
+    const tokens=useReferenceDictionary ? await tokenizer.tokenize(text).catch(()=>[]) : [];
     // Reference readings are position-bound. Do not borrow a different
     // occurrence's ruby as evidence for a candidate location.
-    const reference=addJapaneseIterationEvidence(text,buildFuriganaReadings(text,{text,annotations,libraryAnnotations:[]},{tokenize:()=>tokens}));
+    const reference=addJapaneseIterationEvidence(text,tokens.length ? buildFuriganaReadings(text,{text,projectedAnnotations:annotations,libraryAnnotations:[]},{tokenize:()=>tokens}) : annotations);
     const referenceReadings=new Map();
     const referenceAlternatives=getJapaneseDictionaryReadingAlternatives(text,tokens,reference,fold);
     let reading=0,alternative=0;
@@ -9391,7 +9437,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(offsets[end]?.sourceLine===last.sourceLine && offsets[end]?.end===last.end)continue;
             // A short homophone may match inside unrelated prose. Require
             // the complete spoken span and an actual text boundary at each end.
-            const completeSpan=Boolean(profile && endsAtSentenceBoundaries(first,last));
+            const completeSpan=endsAtSentenceBoundaries(first,last);
             if((shortReading || key!==query) && !completeSpan)continue;
             if(profile && shortReading && normalizeSubtitleUnicode(raw).key.length<4 &&
                 !fieldSpans.some(span=>span.start===start && span.end===end && span.field.ruby.some(item=>
@@ -9570,6 +9616,13 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(nearby.length>1)return {reason:'ambiguous',candidateCount:nearby.length,candidates:nearby};
         }
         let best=candidates;
+        if(!profile && best.length>1){
+            const complete=best.filter(item=>item.completeSpan && item.ranges.length===1);
+            if(complete.length===1){
+                const range=complete[0].ranges[0];
+                if(/^\s*[◆◇●○▪■□▶►]\s*$/u.test(lineTexts.get(range.sourceLine).slice(0,range.start)))best=complete;
+            }
+        }
         if(!shortReading && best.length>1 && sourceLine>=0){const local=best.filter(item=>item.ranges.some(range=>Math.abs(range.sourceLine-sourceLine)<=4));if(local.length===1)best=local;}
         if(best.length!==1)return best.length?{reason:'ambiguous',candidateCount:best.length,candidates:best}:{reason:'no_unicode_alignment'};
         const selected=best[0];
@@ -9631,9 +9684,10 @@ const createCompleteSubtitleReferenceSelector = entries => {
     const paragraphs=new Map();
     let paragraph,last=-2;
     for(const [position,entry] of entries.entries()){
-        if(entry.sourceLine!==last+1 || !paragraph)paragraph={lines:[],length:0};
+        const markedExample=/^\s*[◆◇●○▪■□▶►]/u.test(entry.raw);
+        if(entry.sourceLine!==last+1 || !paragraph || markedExample)paragraph={lines:[],length:0};
         last=entry.sourceLine;
-        if(isTitleLike(entry.raw.trim())){paragraph=null;continue;}
+        if(isTitleLike(entry.raw.trim()) || getNumberedReferenceTemplate(entry).length){paragraph=null;continue;}
         const line={...entry,position,offset:paragraph.length};
         paragraph.lines.push(line);
         paragraph.length+=line.raw.length+1;
@@ -10114,11 +10168,16 @@ const createSubtitleReferenceResolver = searchIndex => {
         let previous=cached?.raw===raw?[...cached.results.values()].filter(result=>(result.aligned || result.trusted) && result.ranges.length):[];
         if(options.sourceLine>=0){const nearby=previous.filter(result=>Math.abs(result.ranges.at(-1).sourceLine-options.sourceLine)<=4);if(nearby.length)previous=nearby;}
         const distinct=new Map(previous.map(result=>[JSON.stringify(result.ranges),result]));
-        if(distinct.size===1){const ranges=[...distinct.values()][0].ranges;return resolve(cue,{...options,sourceLine:ranges.at(-1).sourceLine,after:ranges});}
+        if(distinct.size===1){
+            const ranges=[...distinct.values()][0].ranges;
+            const adjacent=resolve(cue,{...options,sourceLine:ranges.at(-1).sourceLine,after:ranges});
+            if(adjacent.aligned || adjacent.trusted)return adjacent;
+        }
         return resolve(cue,options);
     };
     const resolveUsingNeighbours = (cue,previousCue,nextCue,options) => {
-        const current=resolveFollowing(cue,previousCue,options);
+        const current=resolve(cue,options);
+        if(current.aligned && resolve(cue).aligned)return current;
         // Visiting the previous/next cue in the UI used to create this evidence
         // as a side effect. Verify the loaded neighbours now, without playback.
         let after=[],before=[];
@@ -10126,7 +10185,7 @@ const createSubtitleReferenceResolver = searchIndex => {
             const previous=resolve(previousCue,options);
             if(previous.aligned || previous.trusted) {
                 after=previous.ranges;
-                const retried=resolveFollowing(cue,previousCue,options);
+                const retried=resolve(cue,{...options,sourceLine:after.at(-1).sourceLine,after});
                 if(retried.aligned || retried.trusted)return retried;
             }
         }
@@ -10262,10 +10321,53 @@ const createSubtitleReferenceResolver = searchIndex => {
         return {raw:cue.text,text:cue.text,changed:false,aligned:true,trusted:true,edits:[],ranges,
             referenceText:cue.text,boundaryOmissions:[],alignmentMethod:'opening_heading'};
     };
+    let templateIndex;
+    const resolveNumberedTemplate = (cues,index) => {
+        const cue=cues[index];
+        if(cue.text.length>160)return null;
+        const key=normalizeSubtitleUnicode(cue.text).key;
+        if(!key)return null;
+        if(!templateIndex){
+            templateIndex=new Map();
+            let previous=[];
+            for(const entry of searchIndex.entries){
+                const templates=getNumberedReferenceTemplate(entry);
+                if(!templates.length)continue;
+                for(const item of previous)item.nextLine=entry.sourceLine;
+                previous=templates;
+                for(const item of templates){
+                    const group=templateIndex.get(item.key) || [];
+                    if(!group.some(other=>other.range.sourceLine===item.range.sourceLine))group.push(item);
+                    templateIndex.set(item.key,group);
+                }
+            }
+        }
+        const choices=templateIndex.get(key) || [];
+        let selected=choices.length===1 ? choices[0] : null;
+        if(choices.length>1){
+            // A distinctive nearby example can place repeated templates in
+            // their own section even when translations are never spoken.
+            for(const next of cues.slice(index+1,index+5)){
+                if(templateIndex.has(normalizeSubtitleUnicode(next.text).key))break;
+                const origins=exactPositions(next);
+                const line=origins.length===1 ? origins[0].ranges[0].sourceLine : -1;
+                const bounded=choices.filter(item=>item.range.sourceLine<line && line<(item.nextLine ?? Infinity) && line-item.range.sourceLine<=48);
+                if(bounded.length===1){selected=bounded[0];break;}
+                if(line>=0)break;
+            }
+        }
+        if(!selected)return choices.length ? {raw:cue.text,text:cue.text,changed:false,trusted:false,edits:[],ranges:[],
+            reason:'ambiguous',candidateCount:choices.length} : null;
+        const {range}=selected;
+        return {raw:cue.text,text:cue.text,changed:false,aligned:true,trusted:true,edits:[],ranges:[range],
+            referenceText:range.text,boundaryOmissions:[],alignmentMethod:'numbered_template'};
+    };
     const resolveInTimeline = (cues,index,options={}) => {
         const cue=cues[index];
+        if(!cue)return resolve(cue,options);
+        const template=resolveNumberedTemplate(cues,index);
+        if(template)return template;
         const local=resolveWithNeighbours(cue,cues[index-1],cues[index+1],options);
-        if(!cue)return local;
         if(index===0 && (!local.aligned || local.ranges.length>1)){
             const heading=resolveOpeningHeading(cue,cues[1]);
             if(heading)return heading;
@@ -10273,13 +10375,12 @@ const createSubtitleReferenceResolver = searchIndex => {
         if(local.aligned && resolve(cue).aligned)return local;
         const origins=exactPositions(cue);
         if(origins.length<2){
-            // Teaching audio can skip many lines of unspoken explanation.
-            // A globally unique, complete reading match can recover beyond
-            // the sequential window, without guessing from a nearby line.
-            if(!local.aligned && options.sequential && searchIndex.readingProfile){
-                const global=resolve(cue),start=global.ranges[0];
-                if(global.aligned && global.readingEvidence==='whole_field' &&
-                    start.sourceLine>options.sourceLine+48)return global;
+            // A unique complete sentence can sit beyond the sequential
+            // window when teaching audio skips printed explanations.
+            if(!local.aligned && options.sequential){
+                const global=resolveWithNeighbours(cue,cues[index-1],cues[index+1]);
+                if(global.aligned && global.ranges[0].sourceLine>options.sourceLine+48 && (global.readingEvidence==='whole_field' ||
+                    (origins.length===1 && global.trusted && completeReference(global)?.fullyCovered)))return global;
             }
             return local;
         }
@@ -10324,6 +10425,7 @@ const createSubtitleReferenceResolver = searchIndex => {
     };
     let selectCompleteReference;
     const completeReference = projection => {
+        if(projection?.alignmentMethod==='numbered_template')return {text:projection.referenceText,ranges:projection.ranges,fullyCovered:true,before:'',after:''};
         selectCompleteReference ||= createCompleteSubtitleReferenceSelector(searchIndex?.entries || []);
         return selectCompleteReference(projection);
     };
@@ -24581,7 +24683,7 @@ ${userQ}`;
         document:embeddedKnowledgeAlignmentIndex, subtitles}), [currentIndex,currentSubtitlePresentation,embeddedKnowledgeAlignmentIndex,subtitles]);
     const deferredKnowledgeReferenceFrame = React.useDeferredValue(knowledgeReferenceFrame);
     const deferredReferenceIsCurrent = deferredKnowledgeReferenceFrame.document===embeddedKnowledgeAlignmentIndex &&
-        deferredKnowledgeReferenceFrame.subtitles===subtitles;
+        deferredKnowledgeReferenceFrame.subtitles===subtitles && deferredKnowledgeReferenceFrame.index===currentIndex;
     const hasVerifiedReferenceRange = (currentSubtitlePresentation?.aligned || currentSubtitlePresentation?.trusted) && currentSubtitlePresentation.ranges.length>0;
     const renderedKnowledgeReferenceFrame = referenceSubtitleActive && !hasVerifiedReferenceRange && deferredReferenceIsCurrent
         ? deferredKnowledgeReferenceFrame : knowledgeReferenceFrame;

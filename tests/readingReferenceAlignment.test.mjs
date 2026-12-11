@@ -28,6 +28,84 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],tokenizer);
   return {document,index,cue,profile,resolver:api.createSubtitleReferenceResolver({...index,readingProfile:profile})};
  };
+ test('numbered textbook headings and bilingual examples align during playback, rerender and seek: '+file,async()=>{
+  const ref=[
+   'あ','001 あいかわらず……〔｜相変《あいか》わらず……〕','照常；仍旧；依然',
+   '◆ ｜彼《かれ》の仕事は｜相変《あいか》わらず｜忙《いそが》しい。 他的工作依旧忙碌。',
+   '◆ ｜松本《まつもと》くんは｜相変《あいか》わらず｜遅刻《ちこく》ばかりする。松本还是老样子，老是迟到。',
+   '◆ ｜彼《かれ》は｜相変《あいか》わらず｜日本《にほん》に｜住《す》んでいる。 他依然住在日本。',
+   '002 ……あいだ……〔……｜間《あいだ》……〕','在此期間。',
+   '◆ ｜夫婦《ふうふ》の｜間《あいだ》がうまくいっていない。夫妻之间感情不好。 ❷',
+   '◆ 経営者と労働者の間を調停する。 在劳资双方间调停。'
+  ].join('\n');
+  const document=ruby.parseRubyDocument('[原文]\n'+ref),index=api.buildKnowledgeOriginalSearchIndex(document.text);
+  const captions=['あいかわらず','彼の仕事は相変わらず忙しい','松本くうはあいかわらず遅刻ばかりする',
+   '彼はあいかわらず日本に住んでいる','あいだ','夫婦の間がうまくいっていない','経営者と労働者の間を調停する'];
+  const cues=captions.map((text,i)=>Object.freeze({text,start:i*4,end:i*4+3}));
+  const expected=[2,4,5,6,7,9,10];
+  const lines=document.text.split('\n');
+  const literal=api.createSubtitleReferenceResolver(index);
+  for(const i of [0,1,2,3,4,5,6,5,3,0]){
+   const profile=await api.prepareSubtitleReadingProfile(index,document,cues.slice(Math.max(0,i-1),i+2),tokenizer);
+   for(const warm of [false,true]){
+    const resolver=api.createSubtitleReferenceResolver({...index,readingProfile:profile});
+    const previous={sourceLine:expected[i-1] ?? -1,sequential:i>0};
+    if(warm && i>0)resolver.resolve(cues[i-1]);
+    for(const options of [previous,{sourceLine:expected[i]},{}]){
+     const result=resolver.resolveInTimeline(cues,i,options);
+     assert.equal(result.aligned,true,JSON.stringify({cue:captions[i],options,result}));
+     assert.equal(result.ranges[0].sourceLine,expected[i]);
+     assert.doesNotMatch(result.ranges.map(r=>r.text).join(''),/◆|^\d{3}/u);
+     const complete=resolver.completeReference(result);
+     assert.equal(complete?.text,i===0 || i===4 ? captions[i] : lines[expected[i]].split('。')[0].replace(/^◆ /u,'')+'。');
+     if(i===2 || i===3)assert.ok(result.reviewDifferences.length>0);
+    }
+   }
+  }
+  assert.equal(literal.resolveInTimeline(cues,5,{sourceLine:expected[4],sequential:true}).aligned,true);
+  for(const enabled of [true,false])assert.deepEqual(practiceTimeline(cues,index,cues,enabled),cues);
+ });
+ test('marked examples outrank incidental substrings but equally complete examples remain ambiguous: '+file,()=>{
+  const caption='夫婦の間がうまくいっていない',cue={text:caption,start:12,end:16};
+  const example='◆ '+caption+'。夫妻之间感情不好。';
+  const find=(tail)=>{
+   const ref='「'+caption+'」という意味の例です。\n'+example+tail;
+   return api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n'+ref)).resolveInTimeline([cue],0);
+  };
+  assert.equal(find('').ranges[0].sourceLine,2);
+  assert.equal(find('\n'+example).reason,'ambiguous');
+ });
+ test('template headings preserve Unicode offsets, use section examples for repeats, and exclude ordinary numbered sentences: '+file,()=>{
+  for(const [heading,caption,first,next] of [
+   ['٠١ …الكتابُ…','الكتابُ','هذا كتاب قديم وجميل','هذه مكتبة قريبة جدا'],
+   ['001 …Cafe\u0301 ouvert… [Café ouvert…]','Café ouvert','La terrasse donne sur une rue calme','Le café prépare des boissons chaudes'],
+   ['001 …ภาษาไทย…','ภาษาไทย','ฉันชอบหนังสือเล่มใหม่','เด็กกำลังอ่านหนังสืออยู่']
+  ]){
+   const make=(line)=>api.createSubtitleReferenceResolver(api.buildKnowledgeOriginalSearchIndex('[原文]\n'+line));
+   const cue={text:caption,start:9,end:12};
+   const other={text:next,start:12,end:16};
+   const aligned=make(heading+'\n◆ '+first+'。\n'+heading+'\n◆ '+next+'。');
+   assert.equal(aligned.resolveInTimeline([cue],0).reason,'ambiguous');
+   const result=aligned.resolveInTimeline([cue,other],0);
+   assert.equal(result.alignmentMethod,'numbered_template');
+   assert.equal(result.ranges[0].sourceLine,3);
+   assert.equal(heading.slice(result.ranges[0].start,result.ranges[0].end),result.ranges[0].text);
+   assert.ok(!/[….\[\]\p{Nd}]/u.test(aligned.completeReference(result).text));
+   assert.notEqual(make('001 '+caption+'。').resolveInTimeline([cue],0).alignmentMethod,'numbered_template');
+  }
+ });
+ test('common Japanese textbook wording does not exhaust the reading shortlist: '+file,async()=>{
+  const note='◆ 例文ではあいかわらず同じ表現を何度も何度も詳しく学びます。 這是會略過的中譯解說。\n';
+  const final='◆ ｜松本《まつもと》くんは｜相変《あいか》わらず｜遅刻《ちこく》ばかりする。 松本还是老样子，老是迟到。';
+  const doc=ruby.parseRubyDocument('[原文]\n'+note.repeat(1600)+final);
+  const index=api.buildKnowledgeOriginalSearchIndex(doc.text);
+  const cue={text:'松本くうはあいかわらず遅刻ばかりする'};
+  const profile=await api.prepareSubtitleReadingProfile(index,doc,[{text:'あいかわらず'},cue],tokenizer,1);
+  assert.ok(profile,'a common headword must not disable all pronunciation evidence');
+  const result=api.createSubtitleReferenceResolver({...index,readingProfile:profile}).resolveInTimeline([cue],0);
+  assert.equal(result.ranges[0]?.sourceLine,1601,JSON.stringify(result));
+  assert.equal(result.trusted,false);
+ });
  test('bilingual textbook highlights the spoken Japanese example, preserving timing and reviewable differences: '+file,async()=>{
   const ref='001 あいかわらず……〔……相変わらず……〕\n照常；仍旧；依然\n◆ ｜彼《かれ》の仕事は相変わらず忙しい。 他的工作依旧忙碌。\n◆ ｜松本《まつもと》くんは｜相変《あいか》わらず｜遅刻《ちこく》ばかりする。松本还是老样子，老是迟到。\n◆ 彼は相変わらず日本に住んでいる。 他依然住在日本。';
   const {document,index,cue,profile,resolver}=await setup(ref,'松本くうはあいかわらず遅刻ばかりする');
