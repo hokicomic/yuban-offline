@@ -16,7 +16,9 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
  const marker=source.split('\n').find(line=>line.startsWith('const KNOWLEDGE_ORIGINAL_MARKER_RE ='));
  const sentence=source.slice(source.indexOf('const isAbbreviation ='),source.indexOf('const extractJsonObjectFromText ='));
  const helpers=source.slice(source.indexOf('const normalizeKnowledgeAlignmentText ='),source.indexOf('const MarkdownView ='));
- const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({getJapaneseDocumentFields,prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
+ const api=vm.runInNewContext(marker+'\n'+sentence+helpers+'\n({getJapaneseDocumentFields,prepareSubtitleReadingProfile,createSubtitleReferenceResolver,buildKnowledgeOriginalSearchIndex,applySubtitleReferencePreference,normalizeSubtitleUnicode,groupSubtitlesByReferenceSentences,generateSmartSubtitles,compactSubtitleReferenceLines,buildSubtitlePracticeProjection,buildCompleteSubtitleReading,selectSubtitleDisplay,buildReferenceContextReviewEdits})',{buildFuriganaReadings:ruby.buildFuriganaReadings});
+ const practice=vm.runInNewContext(source.slice(source.indexOf('const tokenizeSubtitlePractice ='),source.indexOf('const SubtitlePractice ='))+
+  '\n({buildSubtitlePracticeDualTokens, updateSubtitlePracticeAnswer, isSubtitlePracticeAnswerCorrect})');
  const timelineCode=source.slice(source.indexOf('    const referenceTimedSubtitles = useMemo'),source.indexOf('    const previousPracticeSubtitlesRef'));
  const practiceTimeline=(cues,index,smart=cues,enabled=true,correction=true)=>vm.runInNewContext(timelineCode+'\nsubtitles',{
   useMemo:fn=>fn(),rawSubtitles:cues,practiceReferenceIndex:index,subtitleSegments:smart,useReferenceSentences:enabled,
@@ -28,6 +30,105 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],tokenizer);
   return {document,index,cue,profile,resolver:api.createSubtitleReferenceResolver({...index,readingProfile:profile})};
  };
+ const exampleContext=[
+  '夫婦の間がうまくいっていない','経営者と労働者の間を調定する','若い人の間で流行している'
+ ];
+ const exampleRows=[
+  '◆ 夫婦の間がうまくいっていない。夫妻之间感情不好。 ❷',
+  '◆ 経営者と労働者の間を調停する。在劳资双方间调停。 ❷',
+  '◆ 若い人の間で流行している。在年轻人之间很流行。'
+ ];
+ const contextualSetup=(rows,captions=exampleContext)=>{
+  const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+rows.join('\n'));
+  const cues=captions.map((text,i)=>Object.freeze({text,start:[32.5,37.62,42.2][i],end:[37.5,42.1,45][i]}));
+  return {index,cues,resolver:api.createSubtitleReferenceResolver(index)};
+ };
+ test('two verified neighbours locate one textbook example and preserve the subtitle choice and timing: '+file,()=>{
+  const {index,cues,resolver}=contextualSetup([exampleRows[0],'註：補充事項。',exampleRows[1],'❷','中譯：在劳资双方间调停。',exampleRows[2]]);
+  const correction='経営者と労働者の間を調停する。';
+  for(const enabled of [true,false]){
+   const timeline=practiceTimeline(cues,index,cues,enabled);
+   assert.deepEqual(timeline,cues);
+   for(const options of [{},{sequential:true,sourceLine:1}]){
+    const result=resolver.resolveInTimeline(timeline,1,options), cue=timeline[1];
+    assert.equal(result.alignmentMethod,'context_between_cues');
+    assert.equal(result.trusted,false);
+    assert.equal(result.raw,exampleContext[1]);
+    assert.equal(result.ranges[0].text,correction);
+    assert.equal(result.ranges[0].start,2);
+    assert.equal(resolver.resolveInTimeline(timeline,1,{allowContextCorrection:false}).alignmentMethod,undefined);
+    assert.equal(resolver.completeReference(result).fullyCovered,true);
+    const [difference]=result.reviewDifferences;
+    assert.equal(difference.edit.from,'調定');
+    assert.equal(difference.edit.to,'調停');
+    for(const decision of ['pending','reference','subtitle']){
+     const originals=new Set(decision==='subtitle'?[difference.signature]:[]);
+     const accepted=new Set(decision==='reference'?[difference.signature]:[]);
+     const choices={originals,accepted,rawProjection:result};
+     const projection=api.applySubtitleReferencePreference(result,accepted,originals);
+     const reference=enabled ? resolver.completeReference(projection) : null;
+     for(const blankMode of [true,false]){
+      const reading=blankMode ? null : api.buildCompleteSubtitleReading(projection,reference,choices);
+      const display=api.selectSubtitleDisplay({cue,projection,reference,reading,completeMode:enabled,correctionEnabled:true,blankMode,choices});
+      assert.equal(display.text,decision==='subtitle'?cue.text:correction);
+      if(decision==='pending'){
+       assert.ok(display.correction.edits.some(edit=>edit.from==='調定' && edit.to==='調停'));
+       if(blankMode){
+        const word=practice.buildSubtitlePracticeDualTokens(display.text,'ja',[],display.correction).find(token=>token.originalText==='調定');
+        assert.equal(word?.correctedText,'調停');
+        for(const answer of ['調定','調停'])
+         assert.equal(practice.isSubtitlePracticeAnswerCorrect(word,practice.updateSubtitlePracticeAnswer(word,null,0,answer)),true);
+       }
+      }
+     }
+    }
+    assert.deepEqual([cue.start,cue.end],[37.62,42.1]);
+   }
+  }
+ });
+ test('context alone never chooses between examples, moves an anchor or substitutes changed digits: '+file,()=>{
+  const [left,middle,right]=exampleRows;
+  for(const [rows,captions] of [
+   [[left,middle,middle,right],exampleContext],
+   [[left,middle,'◆ 交渉の代表者が集まりました。',right],exampleContext],
+   [[left,middle,'◆ 調停合意。',right],exampleContext],
+   [[left,middle,'調停合意。',right],exampleContext],
+   [[left,middle,right,left],exampleContext],
+   [[right,middle,left],exampleContext],
+   [[left,middle,right],[exampleContext[0],exampleContext[1],'参考になる文がありません']],
+   [[left,'◆ 経営者と労働者の間を調停する',right],exampleContext],
+   [[left,middle.replace('経営者','53人の経営者'),right],[exampleContext[0],exampleContext[1].replace('経営者','52人の経営者'),exampleContext[2]]],
+   [[left,middle,right],[exampleContext[0],'経営者と労働者は資格を取りました',exampleContext[2]]]
+  ]){
+   const {cues,resolver}=contextualSetup(rows,captions);
+   assert.notEqual(resolver.resolveInTimeline(cues,1).alignmentMethod,'context_between_cues',rows.join('\n'));
+  }
+ });
+ test('context comparison preserves Unicode, and uncertain same-script lines remain candidates: '+file,()=>{
+  for(const [raw,reference] of [
+   ['Au Cafe\u0301 du village, le rotier écrivait souvent','Au Cafe\u0301 du village, le potier écrivait souvent.'],
+   ['يَقرأ الطالبُ الكتاب في المدرسة الجديدة','يَقرأ الطالبُ الكتاب في المدرسة البعيدة.'],
+   ['เด็กกำลังอ่านหนังสือเล่มเก่าอยู่ในห้องเรียน','เด็กกำลังอ่านหนังสือเล่มเก้าอยู่ในห้องเรียน。']
+  ]){
+   const edits=api.buildReferenceContextReviewEdits(raw,reference);
+   assert.ok(edits?.length,reference);
+   for(const edit of edits)assert.equal(raw.slice(edit.start,edit.end),edit.from);
+  }
+  assert.equal(api.buildReferenceContextReviewEdits('يَقرأ الطالبُ ١٧ كتابا في المدرسة الجديدة','يَقرأ الطالبُ ١٨ كتابا في المدرسة البعيدة.'),null);
+  const captions=['يَكتبُ المعلمُ الدرس اليوم','يَقرأ الطالبُ الكتاب في المدرسة الجديدة','ترجع الأسرة إلى المنزل مساء'];
+  const rows=[captions[0]+'.','A printed translation.', 'يَقرأ الطالبُ الكتاب في المدرسة البعيدة.', 'Note: a comment.',captions[2]+'.'];
+  const located=contextualSetup(rows,captions);
+  const locatedResult=located.resolver.resolveInTimeline(located.cues,1);
+  assert.equal(locatedResult.alignmentMethod,'context_between_cues');
+  const formatted=api.applySubtitleReferencePreference(locatedResult);
+  assert.equal(formatted.text,rows[2]);
+  let replay=formatted.raw;
+  for(const edit of [...formatted.edits].reverse())replay=replay.slice(0,edit.start)+edit.text+replay.slice(edit.end);
+  assert.equal(replay,rows[2]);
+  rows.splice(3,0,'الطلاب يعملون في الحديقة صباحا.');
+  const {cues,resolver}=contextualSetup(rows,captions);
+  assert.notEqual(resolver.resolveInTimeline(cues,1).alignmentMethod,'context_between_cues');
+ });
  test('numbered textbook headings and bilingual examples align during playback, rerender and seek: '+file,async()=>{
   const ref=[
    'あ','001 あいかわらず……〔｜相変《あいか》わらず……〕','照常；仍旧；依然',

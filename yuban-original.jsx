@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.392 · stable-textbook-alignment";
+const APP_VERSION = "v5.393 · contextual-reference-correction";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -7445,7 +7445,7 @@ const retainSubtitleTimelineFallback = (base,verified,index) => {
         sourcePositions ||= new Map(entries.map((entry,i)=>[entry.sourceLine,i]));
         const anchors=[];
         for(let i=from;i<=to;i++){
-            const cue=verified[i],projection=resolver.resolveInTimeline(verified,i);
+            const cue=verified[i],projection=resolver.resolveInTimeline(verified,i,{allowContextCorrection:false});
             const reference=resolver.completeReference(projection);
             const first=projection.ranges[0],last=projection.ranges.at(-1);
             const entry=first && entries[sourcePositions.get(first.sourceLine)];
@@ -7951,8 +7951,14 @@ const shareSubtitleReadingPath = (a,b) => {
     }
     return false;
 };
-const getSubtitleSpanDifferences = (raw,reference) => {
-    const index=text=>{const normalized=normalizeSubtitleUnicode(text),chars=[],positions=[];for(const unit of normalized.units)for(const char of unit.key){chars.push(char);positions.push(unit);}return {chars,positions};};
+const getSubtitleSpanDifferences = (raw,reference,{atomicUnits=false,withReferenceOffsets=false}={}) => {
+    const index=text=>{
+        const {units}=normalizeSubtitleUnicode(text),chars=[],positions=[];
+        // Compare a letter and its combining marks as a whole when producing
+        // review edits. Neither answer can contain half of a written character.
+        for(const unit of units)for(const char of atomicUnits ? [unit.key] : unit.key){chars.push(char);positions.push(unit);}
+        return {chars,positions};
+    };
     const a=index(raw),b=index(reference),n=a.chars.length,m=b.chars.length,w=m+1;
     if(!n || !m || (n+1)*w>600000)return null;
     const dp=new Uint16Array((n+1)*w);
@@ -7963,7 +7969,8 @@ const getSubtitleSpanDifferences = (raw,reference) => {
         const [ai,bj]=first,start=a.positions[ai]?.start ?? raw.length,end=i>ai?a.positions[i-1].end:start;
         const rs=b.positions[bj]?.start ?? reference.length,re=j>bj?b.positions[j-1].end:rs;
         if((ai>0 && a.positions[ai-1].end>start)||(i<n && a.positions[i].start<end)||(bj>0 && b.positions[bj-1].end>rs)||(j<m && b.positions[j].start<re))throw Error('split-comparison-unit');
-        const text=reference.slice(rs,re);edits.push({start,end,text,from:raw.slice(start,end),to:text,kind:'spelling'});first=null;
+        const text=reference.slice(rs,re);edits.push({start,end,text,from:raw.slice(start,end),to:text,kind:'spelling',
+            ...(withReferenceOffsets ? {referenceStart:rs,referenceEnd:re} : {})});first=null;
     };
     try {while(i<n || j<m){if(i<n && j<m && a.chars[i]===b.chars[j]){flush();i++;j++;continue;}first ||= [i,j];if(j<m && (i===n || dp[i*w+j+1]>=dp[(i+1)*w+j]))j++;else i++;}flush();}catch(_){return null;}
     return {edits,agreement:dp[0]/Math.max(n,m)};
@@ -8012,6 +8019,53 @@ const getJapaneseCueReadingKeys = (text,spans,readings,fold) => {
     return keys.slice(1);
 };
 const referenceLessonMarker = /^[\s◆◇●○▪■□▶►]+/u;
+const referenceExampleBullet = /^\s*[◆◇●○▪■□▶►]\s*/u;
+const referenceAnnotationLabel = /^\s*[\[［【]?(?:translations?|notes?|traduction|traducción|übersetzung|перевод|примечание|ترجمة|ملاحظة|[中英日]?[譯译](?:文)?|[註注](?:釋|释|解|記|记)?|翻[譯译]|[和英]訳|訳|注釈)\s*(?:[:：]|[\]］】])/iu;
+const standaloneReferenceNote = /^(?:[①-⑳❶-❿➊-➓]+|\*\d{1,4}|\[\d{1,4}\]|［\d{1,4}］)$/u;
+const referenceContextScripts = ['Latin','Cyrillic','Greek','Arabic','Hebrew','Devanagari','Bengali','Tamil','Thai','Lao','Khmer','Myanmar','Han','Hiragana','Katakana','Hangul']
+    .map(script=>[script,new RegExp(`^\\p{Script=${script}}$`,'u')]);
+const getReferenceContextScripts = text => new Set((text.normalize('NFKC').match(/\p{L}/gu) || []).map(char=>
+    referenceContextScripts.find(([,pattern])=>pattern.test(char))?.[0] || 'unknown'));
+const getReferenceContextFields = (raw,sourceLine) => {
+    if(referenceAnnotationLabel.test(raw.replace(referenceExampleBullet,'')))return [];
+    return getUnicodeReferenceSentences(maskSubtitleLineEndFootnote(raw,true)).flatMap(({index,text},position)=>{
+        const bullet=position===0 ? referenceExampleBullet.exec(text) : null;
+        const stripped=text.slice(bullet?.[0].length || 0).trim();
+        if(!stripped || standaloneReferenceNote.test(stripped) || referenceAnnotationLabel.test(stripped))return [];
+        const start=index+text.indexOf(stripped),end=start+stripped.length;
+        const value=raw.slice(start,end);
+        if(!/[\p{L}\p{N}]/u.test(value))return [];
+        return [{sourceLine,start,end,text:value,marked:Boolean(bullet),followsMarkedExample:position>0 && referenceExampleBullet.test(raw),
+            complete:/\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*$/u.test(value)}];
+    });
+};
+let referenceContextWordSegmenter;
+const buildReferenceContextReviewEdits = (raw,reference) => {
+    const left=normalizeSubtitleUnicode(raw).key,right=normalizeSubtitleUnicode(reference).key;
+    const length=Math.max(Array.from(left).length,Array.from(right).length);
+    if(length<12 || length>300 || !haveSameSubtitleNumberKeys(left,right))return null;
+    const difference=getSubtitleSpanDifferences(raw,reference,{atomicUnits:true,withReferenceOffsets:true});
+    if(!difference || difference.agreement<.88 || !difference.edits.length || difference.edits.length>2)return null;
+    const amount=difference.edits.reduce((n,edit)=>n+Math.max(Array.from(edit.from).length,Array.from(edit.to).length),0);
+    // Require substitutions rather than missing words, and never auto-propose
+    // a changed quantity as the answer based on position alone.
+    if(amount>Math.max(1,Math.floor(length*.10)) || difference.edits.some(({from,to})=>
+        !/\p{L}/u.test(from) || !/\p{L}/u.test(to) || /\p{N}/u.test(from+to)))return null;
+    return difference.edits.map(edit=>{
+        if(difference.edits.length!==1 || typeof Intl.Segmenter!=='function')return edit;
+        const {referenceStart,referenceEnd}=edit;
+        referenceContextWordSegmenter ||= new Intl.Segmenter(undefined,{granularity:'word'});
+        const word=(text,start,end)=>Array.from(referenceContextWordSegmenter.segment(text))
+            .find(item=>item.isWordLike && item.index<=start && item.index+item.segment.length>=end);
+        const a=word(raw,edit.start,edit.end),b=word(reference,referenceStart,referenceEnd);
+        const head=Math.max(edit.start-(a?.index ?? edit.start),referenceStart-(b?.index ?? referenceStart));
+        const tail=Math.max((a?a.index+a.segment.length:edit.end)-edit.end,(b?b.index+b.segment.length:referenceEnd)-referenceEnd);
+        if(head>edit.start || head>referenceStart || raw.slice(edit.start-head,edit.start)!==reference.slice(referenceStart-head,referenceStart) ||
+            raw.slice(edit.end,edit.end+tail)!==reference.slice(referenceEnd,referenceEnd+tail))return edit;
+        const start=edit.start-head,end=edit.end+tail,to=reference.slice(referenceStart-head,referenceEnd+tail);
+        return {...edit,start,end,from:raw.slice(start,end),text:to,to,referenceStart:referenceStart-head,referenceEnd:referenceEnd+tail};
+    });
+};
 // A numbered template may give the same headword twice, in two scripts.
 // Index its written forms separately and keep their original offsets.
 const getNumberedReferenceTemplate = ({raw,sourceLine}) => {
@@ -9180,6 +9234,48 @@ const createSubtitleReferenceResolver = searchIndex => {
         timelinePositions.set(raw,positions);
         return positions;
     };
+    const resolveBetweenVerifiedExamples = (cue,previous,next) => {
+        if(!previous || !next || cue.text.length>600)return null;
+        const anchor=other=>{
+            const positions=exactPositions(other);
+            if(positions.length!==1 || positions[0].ranges.length!==1)return null;
+            const range=positions[0].ranges[0],key=normalizeSubtitleUnicode(other.text).key;
+            return getReferenceContextFields(lineTexts.get(range.sourceLine),range.sourceLine).find(field=>
+                field.complete && field.start<=range.start && field.end>=range.end &&
+                normalizeSubtitleUnicode(field.text).key===key);
+        };
+        const left=anchor(previous),right=anchor(next);
+        if(!left || !right || right.sourceLine<left.sourceLine || right.sourceLine-left.sourceLine>12 ||
+            (right.sourceLine===left.sourceLine && right.start<left.end))return null;
+        const spoken=[previous.text,cue.text,next.text],scripts=getReferenceContextScripts(spoken.join(' '));
+        // A Han-only gloss after a marked Japanese example on the same line
+        // is useful layout evidence. A standalone Han line could be a
+        // Japanese example, so keep it in consideration unless labelled.
+        const japaneseExamples=left.marked && right.marked && spoken.every(text=>japaneseKanaEvidence.test(text));
+        const candidates=[];
+        for(let line=left.sourceLine;line<=right.sourceLine;line++){
+            for(const field of getReferenceContextFields(lineTexts.get(line) || '',line)){
+                if((line===left.sourceLine && field.start<left.end) || (line===right.sourceLine && field.end>right.start))continue;
+                const fieldScripts=getReferenceContextScripts(field.text);
+                if(!field.marked && fieldScripts.size && !fieldScripts.has('unknown') && !scripts.has('unknown') && (
+                    [...fieldScripts].every(script=>!scripts.has(script)) ||
+                    (japaneseExamples && field.followsMarkedExample && fieldScripts.size===1 && fieldScripts.has('Han'))))continue;
+                candidates.push(field);
+                if(candidates.length>1)return null;
+            }
+        }
+        const [candidate]=candidates;
+        if(!candidate?.complete)return null;
+        const raw=cue.text,referenceText=candidate.text;
+        const edits=buildReferenceContextReviewEdits(raw,referenceText);
+        if(!edits)return null;
+        const {sourceLine,start,end,text}=candidate,ranges=[{sourceLine,start,end,text}];
+        return {raw,text:raw,changed:false,aligned:true,trusted:false,edits:[],ranges,referenceText,boundaryOmissions:[],
+            alignmentMethod:'context_between_cues',reviewDifferences:edits.map(edit=>({
+                side:'difference',text:`${edit.from} → ${edit.to}`,edit,
+                signature:JSON.stringify(['context-between-cues',ranges,edit])
+            }))};
+    };
     const adjacent = (left,right) => {
         const end=left?.ranges.at(-1),start=right?.ranges[0];
         if(!end || !start || start.sourceLine<end.sourceLine || start.sourceLine-end.sourceLine>4)return false;
@@ -9278,6 +9374,10 @@ const createSubtitleReferenceResolver = searchIndex => {
         if(local.aligned && resolve(cue).aligned)return local;
         const origins=exactPositions(cue);
         if(origins.length<2){
+            if(!local.aligned && !origins.length && options.allowContextCorrection!==false){
+                const contextual=resolveBetweenVerifiedExamples(cue,cues[index-1],cues[index+1]);
+                if(contextual)return contextual;
+            }
             // A unique complete sentence can sit beyond the sequential
             // window when teaching audio skips printed explanations.
             if(!local.aligned && options.sequential){
@@ -9328,7 +9428,8 @@ const createSubtitleReferenceResolver = searchIndex => {
     };
     let selectCompleteReference;
     const completeReference = projection => {
-        if(projection?.alignmentMethod==='numbered_template')return {text:projection.referenceText,ranges:projection.ranges,fullyCovered:true,before:'',after:''};
+        if(['numbered_template','context_between_cues'].includes(projection?.alignmentMethod))
+            return {text:projection.referenceText,ranges:projection.ranges,fullyCovered:true,before:'',after:''};
         selectCompleteReference ||= createCompleteSubtitleReferenceSelector(searchIndex?.entries || []);
         return selectCompleteReference(projection);
     };
@@ -9430,10 +9531,30 @@ const buildSubtitleReferenceDisplayEdits = (raw, reference) => {
     }
     flush();return edits;
 };
+// Restore the book's case and punctuation around the proposed changes.
+// The original and reference offsets keep both full answer variants intact.
+const formatContextualSubtitleReference = projection => {
+    const {raw,referenceText,edits}=projection;
+    if(!referenceText || !edits.length || edits.some(edit=>edit.referenceStart==null))return projection;
+    const displayEdits=[];
+    let rawAt=0,referenceAt=0;
+    const appendGap=(rawEnd,referenceEnd)=>{
+        for(const edit of buildSubtitleReferenceDisplayEdits(raw.slice(rawAt,rawEnd),referenceText.slice(referenceAt,referenceEnd)))
+            displayEdits.push({...edit,start:rawAt+edit.start,end:rawAt+edit.end});
+    };
+    for(const edit of [...edits].sort((a,b)=>a.start-b.start)){
+        appendGap(edit.start,edit.referenceStart);
+        displayEdits.push(edit);
+        rawAt=edit.end;referenceAt=edit.referenceEnd;
+    }
+    appendGap(raw.length,referenceText.length);
+    return {...projection,text:referenceText,edits:displayEdits,changed:referenceText!==raw};
+};
 const applySubtitleReferenceOriginalText = projection => {
     if (!projection?.aligned || !projection.trusted || !projection.referenceText ||
         projection.reviewDifferences?.length || projection.boundaryOmissions?.length ||
         projection.edits.some(edit=>['quantity_component','date_format'].includes(edit.kind))) return projection;
+    if(projection.alignmentMethod==='context_between_cues')return formatContextualSubtitleReference(projection);
     if(['reading_context','unicode_quantity_context'].includes(projection.alignmentMethod)){const text=projection.referenceText;return {...projection,text,changed:text!==projection.raw,edits:buildSubtitleReferenceDisplayEdits(projection.raw,text),referenceTextApplied:true,referenceNames:[]};}
     if(projection.alignmentMethod==='unicode_exact')return {...projection,referenceTextApplied:true,referenceNames:[]};
     let reference=projection.referenceText;
@@ -9494,7 +9615,8 @@ const applySubtitleReferencePreference = (projection, accepted, originals) => {
     const reference=confirmed.referenceText;
     const useReferencePunctuation=confirmed.alignmentMethod==='reading_context' && preferred.length===pending.length &&
         reference && normalizeSubtitleUnicode(provisional.text).key===normalizeSubtitleUnicode(reference).key;
-    const display=useReferencePunctuation
+    const useContextFormatting=confirmed.alignmentMethod==='context_between_cues' && preferred.length===pending.length;
+    const display=useContextFormatting ? formatContextualSubtitleReference(provisional) : useReferencePunctuation
         ? {...provisional,text:reference,edits:buildSubtitleReferenceDisplayEdits(provisional.raw,reference)}
         : provisional;
     return {...display,trusted:confirmed.trusted,reviewDifferences:pending,
@@ -9523,6 +9645,7 @@ const reviewPartialSubtitleDifferences = (projection, reference) => {
 };
 const buildCompleteSubtitleReading = (projection, reference, {originals,accepted,rawProjection=projection}={}) => {
     if(!reference)return null;
+    if(projection.alignmentMethod==='context_between_cues')return projection;
     const includesWords=text=>/[\p{L}\p{M}\p{N}]/u.test(text);
     const prefix=includesWords(reference.before) && reference.text.startsWith(reference.before)?reference.before:'';
     const suffix=includesWords(reference.after) && reference.text.endsWith(reference.after)?reference.after:'';
