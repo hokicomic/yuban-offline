@@ -212,26 +212,91 @@ export function buildFuriganaReadings(text,document,tokenizer,overrides={}) {
  for(const item of sorted)if(!kept.length || item.start>=kept[kept.length-1].end)kept.push(item);
  return kept;
 }
-let tokenizerPromise;
+function openReadingWorker(path) {
+ const worker=new Worker(new URL(path,document.baseURI).href);
+ const pending=new Map();
+ let nextId=0,failure;
+ const finish=(id,error,response)=>{
+  const task=pending.get(id);
+  if(!task)return;
+  pending.delete(id);
+  clearTimeout(task.timer);
+  if(error)task.reject(error);
+  else task.resolve(response);
+ };
+ const close=error=>{
+  if(failure)return;
+  failure=error;
+  for(const id of pending.keys())finish(id,error);
+  worker.terminate();
+ };
+ worker.onerror=()=>close(Error('離線字典工作程序載入失敗'));
+ worker.onmessageerror=()=>close(Error('離線字典回傳無法讀取'));
+ worker.onmessage=({data})=>finish(data.id,data.error?Error(data.error):null,data);
+ return {
+  get failed(){return Boolean(failure);},
+  close,
+  request:(payload,timeout)=>new Promise((resolve,reject)=>{
+   if(failure){reject(failure);return;}
+   const id=++nextId;
+   const timer=setTimeout(()=>finish(id,Error('離線字典載入逾時，可稍後再試')),timeout);
+   pending.set(id,{resolve,reject,timer});
+   try {worker.postMessage({id,...payload});}
+   catch(error){close(error);}
+  }),
+ };
+}
+
+const normalizeDictionaryReadings=readings=>[...new Set(readings.map(toHiragana).filter(rubyReadingValid))];
+let tokenizerWorker,tokenizerPromise,kanjiWorker,cacheRegistration;
 export function loadJapaneseTokenizer() {
- if(tokenizerPromise)return tokenizerPromise;
- tokenizerPromise=(async()=>{
-  // All assets are served with the app. Never send learning text to a service.
-  if(location.protocol!=='file:' && navigator.serviceWorker) {
-   try {const registration=await navigator.serviceWorker.register('./furigana-sw.js');await new Promise(resolve=>{if(registration.active)return resolve();const timer=setTimeout(resolve,10000);const worker=registration.installing || registration.waiting;if(!worker){clearTimeout(timer);return resolve();}worker.addEventListener('statechange',()=>{if(worker.state==='activated' || worker.state==='redundant'){clearTimeout(timer);resolve();}});});}catch(_){}
-  }
-  const worker=new Worker(new URL('./furigana-worker.js?v=reading-candidates-2',document.baseURI).href);
-  let nextId=0;const pending=new Map();
-  const fail=error=>{for(const task of pending.values()){clearTimeout(task.timer);task.reject(error);}pending.clear();worker.terminate();tokenizerPromise=null;};
-  worker.onerror=()=>fail(Error('離線字典工作程序載入失敗；原文讀音仍可使用'));
-  worker.onmessage=event=>{const task=pending.get(event.data.id);if(!task)return;pending.delete(event.data.id);clearTimeout(task.timer);event.data.error?task.reject(Error(event.data.error)):task.resolve(event.data.readings ?? event.data.tokens);};
-  const request=(text,lookup=false)=>new Promise((resolve,reject)=>{
-   const id=++nextId,timer=setTimeout(()=>fail(Error('離線字典載入逾時，可稍後再試')),90000);
-   pending.set(id,{resolve,reject,timer});worker.postMessage({id,text,lookup});
-  });
-  await request(null);return {
-   tokenize:text=>request(text),
-   lookupReadings:async surface=>[...new Set((await request(surface,true)).map(toHiragana).filter(rubyReadingValid))],
-  };
- })().catch(error=>{tokenizerPromise=null;throw error;});return tokenizerPromise;
+ if(tokenizerPromise && !tokenizerWorker?.failed)return tokenizerPromise;
+ // An unavailable cache must never delay worker startup.
+ if(!cacheRegistration && location.protocol!=='file:' && navigator.serviceWorker){
+  cacheRegistration=navigator.serviceWorker.register('./furigana-sw.js').catch(()=>{cacheRegistration=null;});
+ }
+ let worker;
+ try {worker=openReadingWorker('./furigana-worker.js?v=bounded-worker-1');}
+ catch(error){return Promise.reject(error);}
+ tokenizerWorker=worker;
+ tokenizerPromise=worker.request({text:null},20000).then(()=>({
+  tokenize:async text=>(await worker.request({text},8000)).tokens,
+  lookupReadings:async text=>normalizeDictionaryReadings((await worker.request({text,lookup:true},2500)).readings),
+ })).catch(error=>{worker.close(error);throw error;});
+ return tokenizerPromise;
+}
+
+async function lookupKanjiReadings(characters) {
+ if(!kanjiWorker || kanjiWorker.failed)kanjiWorker=openReadingWorker('./furigana-kanji-worker.js?v=1');
+ const worker=kanjiWorker;
+ try {return (await worker.request({characters},4500)).readings;}
+ catch(error){worker.close(error);throw error;}
+}
+
+export async function lookupJapaneseEditorCandidates(base) {
+ let startupTimer;
+ const dictionary=await Promise.race([
+  loadJapaneseTokenizer().catch(()=>null),
+  new Promise(resolve=>{startupTimer=setTimeout(resolve,2500,null);}),
+ ]).finally(()=>clearTimeout(startupTimer));
+ let dictionaryUnavailable=!dictionary;
+ const lookup=async text=>{
+  if(!dictionary)return [];
+  try {return await dictionary.lookupReadings(text);}
+  catch(_){dictionaryUnavailable=true;return [];}
+ };
+ const exact=await lookup(base);
+ const characters=/^\p{Script=Han}+$/u.test(base)?Array.from(base):[];
+ if(!characters.length || (characters.length>1 && exact.length))return {readings:exact,parts:[],unavailable:dictionaryUnavailable};
+
+ const unique=[...new Set(characters)];
+ const [supplemental,lexical]=await Promise.all([
+  lookupKanjiReadings(unique).catch(()=>{dictionaryUnavailable=true;return [];}),
+  characters.length===1?Promise.resolve([exact]):Promise.all(unique.map(lookup)),
+ ]);
+ const byCharacter=new Map(unique.map((base,index)=>[
+  base,normalizeDictionaryReadings([...(lexical[index] || []),...(supplemental[index] || [])]),
+ ]));
+ if(characters.length===1)return {readings:byCharacter.get(base),parts:[],unavailable:dictionaryUnavailable};
+ return {readings:[],parts:characters.map(base=>({base,readings:byCharacter.get(base)})),unavailable:dictionaryUnavailable};
 }

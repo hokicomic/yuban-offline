@@ -6,15 +6,9 @@ import {createRequire} from 'node:module';
 import {fileURLToPath} from 'node:url';
 const require=createRequire(import.meta.url);
 const api=await import('data:text/javascript;base64,'+Buffer.from(readFileSync(new URL('../furigana.js',import.meta.url),'utf8')).toString('base64'));
-const worker=vm.createContext({self:{},URL});
-let kanjiDataLoads=0;
-worker.importScripts=path=>{
- if(path!=='./assets/kuromoji/kanji-readings-17.0.0.js')return;
- kanjiDataLoads++;
- vm.runInContext(readFileSync(new URL('../'+path,import.meta.url),'utf8'),worker);
-};
-const {enrich,lookup,editorLookup}=vm.runInContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+
- '\n({enrich:enrichJapaneseReadingTokens,lookup:lookupJapaneseReadings,editorLookup:lookupEditorReadings})',worker);
+const worker=vm.createContext({self:{},URL,importScripts(){}});
+const {enrich,lookup}=vm.runInContext(readFileSync(new URL('../furigana-worker.js',import.meta.url),'utf8')+
+ '\n({enrich:enrichJapaneseReadingTokens,lookup:lookupJapaneseReadings})',worker);
 const dictionary=await new Promise((resolve,reject)=>require('kuromoji').builder({dicPath:fileURLToPath(new URL('../assets/kuromoji/dict/',import.meta.url))}).build((e,t)=>e?reject(e):resolve(t)));
 const analyze=text=>{const tokens=enrich(text,dictionary);return {tokenize:()=>tokens};};
 const readings=(text,raw='',overrides={})=>api.buildFuriganaReadings(text,api.parseRubyDocument(raw),analyze(text),overrides);
@@ -25,14 +19,18 @@ test('the offline trie returns exact dictionary readings including one-kanji ent
  assert.equal(new Set(values).size,values.length);
  assert.deepEqual(Array.from(lookup('日🐻',dictionary)),[]);
 });
-test('the supplemental kanji data fills missing editor candidates without changing automatic readings',()=>{
- assert.deepEqual(Array.from(editorLookup('数日',dictionary)),[]);
- assert.equal(kanjiDataLoads,0);
+test('the separate kanji worker returns missing editor candidates without changing automatic readings',()=>{
+ let result;
+ const supplemental=vm.createContext({self:{postMessage:value=>{result=value;}}});
+ supplemental.importScripts=path=>vm.runInContext(readFileSync(new URL('../'+path,import.meta.url),'utf8'),supplemental);
+ vm.runInContext(readFileSync(new URL('../furigana-kanji-worker.js',import.meta.url),'utf8'),supplemental);
+ assert.deepEqual(Array.from(lookup('数日',dictionary)),[]);
  assert.ok(!Array.from(lookup('日',dictionary)).includes('ジツ'));
- assert.ok(Array.from(editorLookup('数',dictionary)).includes('スウ'));
- assert.ok(Array.from(editorLookup('日',dictionary)).includes('ジツ'));
- assert.ok(Array.from(editorLookup('日',dictionary)).includes('ヒ'));
- assert.equal(kanjiDataLoads,1);
+ supplemental.self.onmessage({data:{id:7,characters:['数','日','🦊']}});
+ assert.equal(result.id,7);
+ assert.ok(result.readings[0].includes('スウ'));
+ assert.ok(result.readings[1].includes('ジツ'));
+ assert.equal(result.readings[2].length,0);
  assert.ok(!readings('これは1月の最初の数日のことです。').some(item=>['数','日','数日'].includes(item.base)));
 });
 test('今日 receives its full contextual dictionary reading instead of imported 今 and 日 ruby',()=>{
@@ -178,4 +176,27 @@ test('selected source range wins over another occurrence of the same text',()=>{
  const text='一日です。',ranges=[{sourceLine:1,start:0,end:text.length,text}];
  assert.equal(api.projectAlignedRuby(text,doc,ranges)[0]?.reading,'ついたち');
  assert.equal(api.projectAlignedRuby(text,doc,[{...ranges[0],sourceLine:9}]).length,0);
+});
+test('cache errors cannot prevent the browser from receiving the dictionary asset',async()=>{
+ const script=readFileSync(new URL('../furigana-sw.js',import.meta.url),'utf8');
+ for(const stage of ['open','put']){
+  let onFetch,served,lifetime;
+  const response={ok:true,clone:()=>({})};
+  const fail=()=>Promise.reject(Error('Cache storage unavailable'));
+  const cache={match:async()=>null,put:fail};
+  const origin='https://example.test/yuban/';
+  vm.runInNewContext(script,{
+   self:{registration:{scope:origin},addEventListener:(name,handler)=>{if(name==='fetch')onFetch=handler;}},
+   URL,
+   caches:{open:stage==='open'?fail:async()=>cache},
+   fetch:async()=>response,
+  });
+  onFetch({
+   request:{url:origin+'assets/kuromoji/dict/base.dat.gz',method:'GET'},
+   respondWith:value=>{served=value;},
+   waitUntil:value=>{lifetime=value;},
+  });
+  assert.equal(await served,response);
+  await lifetime;
+ }
 });

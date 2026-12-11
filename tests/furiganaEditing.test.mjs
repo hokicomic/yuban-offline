@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {createRequire} from 'node:module';
 const require=createRequire(import.meta.url);
 const compiled=await build({entryPoints:[fileURLToPath(new URL('../FuriganaView.jsx',import.meta.url))],bundle:true,write:false,format:'cjs',platform:'node',packages:'external'});
-function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexedDB,notificationFails=false,text='日本人',originalReading='にっぽんじん'}={}){
+function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexedDB,notificationFails=false,text='日本人',originalReading='にっぽんじん',primaryFails=false}={}){
  const slots=[],effects=[],bus=new EventTarget();bus.innerWidth=390;
  if(notificationFails)bus.dispatchEvent=()=>{throw Error("Notification failed");};
  let cursor=0,dirty=false;
@@ -16,11 +16,22 @@ function harness({hidden=false,storage=new Map(),blockLocalStorage=false,indexed
   useEffect:(fn,deps)=>memo(()=>{effects.push(fn)},deps)};
  const module={exports:{}};
  class DictionaryWorker {
-  postMessage({id,text,lookup}){
+  constructor(url){this.supplemental=url.includes('furigana-kanji-worker.js');}
+  terminate(){}
+  postMessage({id,text,lookup,characters}){
+   if(this.supplemental){
+    const variants={数:['スウ','カズ'],日:['ジツ','ニチ']};
+    queueMicrotask(()=>this.onmessage({data:{id,readings:characters.map(character=>variants[character] || [])}}));
+    return;
+   }
+   if(primaryFails){
+    queueMicrotask(()=>this.onmessage({data:{id,error:'離線字典載入逾時，可稍後再試'}}));
+    return;
+   }
    const readings={
     日本人:['ニホンジン','にほんじん','ニッポンジン','*'],
     数:['スウ','カズ'],
-    日:['ヒ','ニチ','ジツ'],
+    日:['ヒ','ニチ'],
    }[text] || [];
    queueMicrotask(()=>this.onmessage({data:lookup?{id,readings}:{id,tokens:[]}}));
   }
@@ -90,6 +101,24 @@ test('unknown compounds let learners choose each kanji reading and save the comb
  const reopened=harness({...options,storage:h.storage});
  await flush();reopened.render();
  assert.equal(reopened.find(n=>n.props['data-furigana-reading']!==undefined).props.children[0],'すうじつ');
+});
+test('primary dictionary failure leaves the reading controls visible after cancel and still offers kanji choices',async()=>{
+ const h=harness({text:'数日',originalReading:'',primaryFails:true});
+ const flush=()=>new Promise(resolve=>setImmediate(resolve));
+ const timeout=()=>h.find(n=>n.props?.children.includes('離線字典載入逾時，可稍後再試'));
+ await flush();h.render();
+ assert.ok(timeout());
+ h.open();await flush();h.render();
+ assert.ok(h.find(n=>n.props['aria-label']==='第 2 字 日 選 じつ'));
+ h.key('Escape');
+ assert.ok(timeout());
+ assert.equal(h.find(n=>n.props['aria-label']==='更正数日讀音').props.children[0],'補讀音');
+ assert.equal(h.storage.size,0);
+ h.open();await flush();h.render();
+ h.input().props.onBlur({currentTarget:{value:'',parentElement:{contains:()=>false}},relatedTarget:null});
+ h.render();
+ assert.ok(timeout());
+ assert.equal(h.storage.size,0);
 });
 test('one-click readings survive a full localStorage and are restored from IndexedDB after reopening',async()=>{
  const records=new Map(),indexedDB={open(){
