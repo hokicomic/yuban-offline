@@ -430,6 +430,66 @@ for (const file of ['yuban-original.jsx', '語伴20260713.1-codex.js']) {
         assert.match(uncertain.reason,/ambiguous/u);
         assert.equal(repeated.completeReference(uncertain),null);
     });
+    test('headings and datelines stay outside the first complete body sentence: '+file,()=>{
+        for (const [headers, opening, continuation, following] of [
+            [['Politics','Dec 10th 2026'], 'Three months after winning a state election, the party formed a government',
+                'and won the support of several other lawmakers.', 'The next story begins here.'],
+            [['### The Harbour'], 'The town council announced new plans for the harbour',
+                'after consulting residents and reviewing its budget.', 'The next vote takes place in May.'],
+            [['ニュース','２０２６年１２月１０日'], '新しい看板は来年の春に完成し',
+                'また電気で光るようになります。', '昔の看板は町の博物館にあります。'],
+            [['أخبار المدينة','١٠/١٢/٢٠٢٦'], 'وافق المجلس على تطوير الحديقة',
+                'بعد مراجعة مقترحات السكان والميزانية.', 'سيبدأ العمل في الربيع.'],
+            [['Cafe\u0301 et culture','2026-12-10'], 'Le conseil a approuvé les travaux au Café du Port',
+                'après avoir consulté les habitants du quartier.', 'Les travaux commenceront au printemps.'],
+        ]) {
+            const referenceText=[headers.join('\n'),opening,continuation,following].join('\n');
+            const body=opening+(continuation.startsWith('また')?'':' ')+continuation;
+            const cues=[{text:opening,start:6.56,end:9.25},{text:continuation,start:9.25,end:12.58},
+                {text:following,start:12.58,end:15.04}];
+            const engine=resolver(referenceText);
+            const projection=engine.resolve(cues[0]);
+            assert.equal(projection.aligned,true,opening);
+            const reference=engine.completeReference(projection);
+            assert.equal(reference?.text,body);
+            assert.equal(reference.before,'');
+            assert.deepEqual(Array.from(reference.ranges,range=>range.sourceLine),[headers.length+1,headers.length+2]);
+            const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+referenceText);
+            const timed=api.groupSubtitlesByReferenceSentences(cues,index);
+            assert.equal(timed.length,2,body);
+            assert.deepEqual([timed[0].start,timed[0].end],[6.56,12.58]);
+            assert.equal(timed[1],cues[2]);
+            const combined=engine.resolve(timed[0]);
+            const full=engine.completeReference(combined);
+            assert.equal(full?.fullyCovered,true,body);
+            assert.equal(api.selectSubtitleDisplay({cue:timed[0],projection:combined,reference:full,
+                reading:api.buildCompleteSubtitleReading(combined,full),completeMode:true,correctionEnabled:true}).text,body);
+            assert.equal(api.selectSubtitleDisplay({cue:cues[0],projection,completeMode:false,correctionEnabled:false}).text,opening);
+        }
+    });
+    test('headings with their own cues keep observed timings and wrapped prose keeps dates: '+file,()=>{
+        const body='The committee approved the entire report after consulting the residents.';
+        const referenceText='Politics\nDec 10th 2026\n'+body;
+        const cues=[{start:0,end:1,text:'Politics'},{start:1,end:3,text:'Dec 10th 2026'},{start:3,end:7,text:body}];
+        const engine=resolver(referenceText);
+        assert.equal(engine.completeReference(engine.resolve(cues[0])),null);
+        assert.equal(engine.completeReference(engine.resolve(cues[2]))?.text,body);
+        const index=api.buildKnowledgeOriginalSearchIndex('[原文]\n'+referenceText);
+        const previouslyMerged=[{start:0,end:7,text:cues.map(cue=>cue.text).join(' ')}];
+        assert.deepEqual(api.groupSubtitlesByReferenceSentences(cues,index,previouslyMerged),cues);
+        const singleOriginal=previouslyMerged[0];
+        assert.equal(api.groupSubtitlesByReferenceSentences([singleOriginal],index)[0],singleOriginal);
+        const singleProjection=engine.resolve(singleOriginal);
+        const singleReference=engine.completeReference(singleProjection);
+        assert.equal(singleReference,null);
+        assert.equal(api.selectSubtitleDisplay({cue:singleOriginal,projection:singleProjection,reference:singleReference,
+            completeMode:true,correctionEnabled:true}).text,singleOriginal.text);
+
+        const realWrap='The meeting scheduled for\n2026-12-10\nwill take place at City Hall.';
+        const wrapEngine=resolver(realWrap);
+        assert.equal(wrapEngine.completeReference(wrapEngine.resolve({text:'will take place at City Hall.'}))?.text,
+            realWrap.replaceAll('\n',' '));
+    });
     test('full-reference sentence practice joins adjacent timed cues and retains raw captions: ' + file, () => {
         const first='After a quick wash, Vera dons her morning gear—a polo shirt with a Ralph Lauren logo so big that it covers her entire left breast';
         const tail='(well, okay, thanks to the ravages of time and gravity, it covers the top half of her breast) and sweatpants.';

@@ -1234,7 +1234,7 @@ const { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, g
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.395 · furigana-recovery";
+const APP_VERSION = "v5.396 · reference-heading-boundaries";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8622,22 +8622,36 @@ const getSubtitleReferenceSentenceText = (ranges, lineTexts) => {
 // can replace the existing segmentation; unmatched material stays as it was.
 const groupSubtitlesByReferenceSentences = (cues, index, baseSegments = cues) => {
     if (!cues?.length || !index?.entries?.length) return cues;
-    const sentences = getSubtitleGroupingSentences(index.entries);
+    const standaloneLines = getStandaloneReferenceLines(index.entries);
+    const sentences = getSubtitleGroupingSentences(index.entries, standaloneLines);
     const grouped = groupWordStrategySubtitles(cues,sentences);
     const referenceSegments = groupUnicodeSubtitlesByReferenceSentences(grouped,sentences);
     if (baseSegments === cues) return referenceSegments;
-    const verified = preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index);
-    return retainSubtitleTimelineFallback(baseSegments,verified,index);
+    const verified = preserveWholeCueSubtitleMerges(referenceSegments,baseSegments,index,standaloneLines);
+    return retainSubtitleTimelineFallback(baseSegments,verified,index,standaloneLines);
 };
 
 // Choose between corresponding runs of the two timelines. The original
 // practice units are the fallback. A regrouping must account for all text
 // and share the run's outer timestamps.
-const retainSubtitleTimelineFallback = (base,verified,index) => {
+const retainSubtitleTimelineFallback = (base,verified,index,standaloneLines) => {
     const byStart=new Map(verified.map((cue,i)=>[cue.start,i]));
     const compact=text=>text.replace(/\s+/gu,'');
     const joined=cues=>compact(cues.map(cue=>cue.text).join(''));
-    let resolver, entries, sourcePositions;
+    let resolver, entries, sourcePositions, standaloneByText;
+    const getStandaloneAnchor = cue => {
+        if (!standaloneByText) {
+            standaloneByText = new Map();
+            for (const {sourceLine, raw} of entries) {
+                if (!standaloneLines.has(sourceLine)) continue;
+                const key = normalizeSubtitleUnicode(raw).key;
+                const text = raw.trim();
+                const start = raw.indexOf(text);
+                standaloneByText.set(key, standaloneByText.has(key) ? null : {sourceLine,start,end:start+text.length});
+            }
+        }
+        return standaloneByText.get(normalizeSubtitleUnicode(cue.text).key);
+    };
     const canResegment = (from,to,baseline) => {
         if(from===to && verified[from].sourceCues?.length)return true;
         if(baseline.length===1 && from===to)return false;
@@ -8654,7 +8668,11 @@ const retainSubtitleTimelineFallback = (base,verified,index) => {
                 first.end===entry?.raw.trimEnd().length && !/\p{Sentence_Terminal}/u.test(entry.raw) &&
                 normalizeSubtitleUnicode(entry.raw).key===normalizeSubtitleUnicode(cue.text).key;
             if(reference?.fullyCovered || wholeLabel)anchors.push({i,first,last});
-            else if(reference)return false; // A proven partial match cannot authorize cutting the baseline.
+            else {
+                const standalone = getStandaloneAnchor(cue);
+                if (standalone) anchors.push({i,first:standalone,last:standalone});
+                else if (reference) return false; // A proven partial match cannot authorize cutting the baseline.
+            }
         }
         // A smart estimate can straddle an observed cue boundary. When the
         // next original cue has a verified start, restore that observed cut.
@@ -8701,7 +8719,7 @@ const retainSubtitleTimelineFallback = (base,verified,index) => {
 // Keep an existing merge only when it uses whole original cues, with the
 // same text and endpoints, and the reference confirms the sentence boundaries.
 // Punctuation missing from the LRC must not erase known cue boundaries.
-const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
+const preserveWholeCueSubtitleMerges = (cues, baseSegments, index, standaloneLines) => {
     if (cues === baseSegments || !baseSegments?.length) return cues;
     const byStart = new Map(baseSegments.map(segment => [segment.start, segment]));
     const compact = text => text.replace(/\s+/gu, '');
@@ -8716,6 +8734,7 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
         lines ||= new Map(index.entries.map(entry=>[entry.sourceLine,entry.raw]));
         const first = boundaryOmissions?.find(item=>item.side==='leading')?.range || ranges[0];
         const last = ranges.at(-1);
+        if (ranges.some(range=>standaloneLines.has(range.sourceLine))) return false;
         // Check both boundaries in the surrounding source. A matched fragment
         // can end with a period in someone's initials. A confirmed source
         // location for a missing opening permits grouping without inserting it.
@@ -8726,7 +8745,7 @@ const preserveWholeCueSubtitleMerges = (cues, baseSegments, index) => {
             source+=lines.get(line)+(line<last.sourceLine?' ':'');
         }
         const end=offsets.get(last.sourceLine)+last.end;
-        if(lines.has(last.sourceLine+1))source+=' '+lines.get(last.sourceLine+1);
+        if(lines.has(last.sourceLine+1) && !standaloneLines.has(last.sourceLine+1))source+=' '+lines.get(last.sourceLine+1);
         const sentences=getUnicodeReferenceSentences(source);
         const contentStart=({index,text})=>index+text.match(/^[\s\p{Ps}\p{Pi}"']*/u)[0].length;
         const firstSentence=sentences.findIndex(sentence=>contentStart(sentence)===first.start);
@@ -8787,7 +8806,53 @@ const maskSubtitleLineEndFootnote = (text, keepOffsets=false) =>
     text.replace(/(\p{Sentence_Terminal}[\p{Pe}\p{Pf}"']*)(\*\d{1,4})(?=[\t ]*$)/u,
         (_,ending,note)=>ending+(keepOffsets?' '.repeat(note.length):''));
 
-const getSubtitleGroupingSentences = entries => {
+const referenceLineTerminal = /\p{Sentence_Terminal}+[\p{Pe}\p{Pf}"']*$/u;
+const isReferenceDateline = text => {
+    const date = normalizeSubtitleDecimalDigits(text.normalize('NFKC'));
+    const valid = (month, day) => month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    const yearFirst = date.match(/^\d{4}([./-])(\d{1,2})\1(\d{1,2})$/u);
+    if (yearFirst) return valid(Number(yearFirst[2]), Number(yearFirst[3]));
+    const yearLast = date.match(/^(\d{1,2})([./-])(\d{1,2})\2\d{4}$/u);
+    if (yearLast) {
+        const first = Number(yearLast[1]);
+        const second = Number(yearLast[3]);
+        return valid(first, second) || valid(second, first);
+    }
+    const eastAsian = date.match(/^\d{4}\s*(?:年|년)\s*(\d{1,2})\s*(?:月|월)(?:\s*(\d{1,2})\s*(?:日|일))?$/u);
+    if (eastAsian) return valid(Number(eastAsian[1]), Number(eastAsian[2] || 1));
+    const named = date.match(/^(?:(\p{L}+)\.?\s+(\d{1,2})(?:st|nd|rd|th)?|(\d{1,2})(?:st|nd|rd|th)?\s+(\p{L}+)\.?)[,]?\s+\d{4}$/iu);
+    if (!named) return false;
+    const month = named[1] || named[4];
+    const day = Number(named[2] || named[3]);
+    return SUBTITLE_CALENDAR_MONTH.test(month[0].toUpperCase() + month.slice(1).toLowerCase()) && day >= 1 && day <= 31;
+};
+
+// Use document structure to distinguish headings from text wrapped onto
+// another line. A short fragment by itself is common in ordinary prose.
+const getStandaloneReferenceLines = entries => {
+    const standalone = new Set();
+    for (const [position, entry] of entries.entries()) {
+        const text = entry.raw.trim();
+        if (isTitleLike(text) || /^#{1,6}\s+\S/u.test(text)) {
+            standalone.add(entry.sourceLine);
+            continue;
+        }
+        if (text.length > 40 || !/\p{Nd}/u.test(text) || !isReferenceDateline(text)) continue;
+        const previous = entries[position - 1];
+        const next = entries[position + 1];
+        const title = previous?.sourceLine === entry.sourceLine - 1 ? previous.raw.trim() : '';
+        const following = next?.sourceLine === entry.sourceLine + 1 ? next.raw.trim() : '';
+        const firstLetter = following.match(/\p{L}/u)?.[0] || '';
+        if (/[,，、;；]$/u.test(title) || /^\p{Ll}$/u.test(firstLetter)) continue;
+        standalone.add(entry.sourceLine);
+        if (title && title.length <= 64 && !referenceLineTerminal.test(title) &&
+            /^[\p{L}\p{M}][\p{L}\p{M}\p{Zs}'’\-–—]*$/u.test(title))
+            standalone.add(previous.sourceLine);
+    }
+    return standalone;
+};
+
+const getSubtitleGroupingSentences = (entries, standaloneLines) => {
     const sentences=[];
     let paragraph=[],lastLine=-2;
     const flush=()=>{
@@ -8800,7 +8865,7 @@ const getSubtitleGroupingSentences = entries => {
     for(const {sourceLine,raw} of entries){
         if(sourceLine!==lastLine+1)flush();
         lastLine=sourceLine;
-        if(isTitleLike(raw.trim())){flush();continue;}
+        if(standaloneLines.has(sourceLine)){flush();continue;}
         // Keep end-of-line ebook footnotes out of the next sentence's
         // opening words. The original entries and highlight offsets are unchanged.
         paragraph.push(maskSubtitleLineEndFootnote(raw));
@@ -9837,13 +9902,14 @@ const locateCompleteSubtitleReferenceContext = (words,tokens,lineTexts,starts,ra
 // Use the aligned offsets to locate the surrounding original sentence.
 // Sentence selection reads the document and has no authority over playback.
 const createCompleteSubtitleReferenceSelector = entries => {
+    const standaloneLines = getStandaloneReferenceLines(entries);
     const paragraphs=new Map();
     let paragraph,last=-2;
     for(const [position,entry] of entries.entries()){
         const markedExample=/^\s*[◆◇●○▪■□▶►]/u.test(entry.raw);
         if(entry.sourceLine!==last+1 || !paragraph || markedExample)paragraph={lines:[],length:0};
         last=entry.sourceLine;
-        if(isTitleLike(entry.raw.trim()) || getNumberedReferenceTemplate(entry).length){paragraph=null;continue;}
+        if(standaloneLines.has(entry.sourceLine) || getNumberedReferenceTemplate(entry).length){paragraph=null;continue;}
         const line={...entry,position,offset:paragraph.length};
         paragraph.lines.push(line);
         paragraph.length+=line.raw.length+1;
