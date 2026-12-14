@@ -29,7 +29,7 @@ import { DEFAULT_FSRS_CONFIG, FSRS_SCHEMA_VERSION, applyFsrsRating, dueInLabel, 
 // [CONFIG] API KEY
 // ============================================================================
 const apiKey = "";
-const APP_VERSION = "v5.396 · reference-heading-boundaries";
+const APP_VERSION = "v5.397 · optional-textbook-particles";
 let bridgeRuntimeStats = { tx: 0, rx: 0, echo: 0, lastType: "", lastKeys: "" };
 const AI_NOTES_CACHE_SCHEMA_VERSION = "20261008.1";
 const EXPLAIN_ENABLE_SECOND_PASS = false; // default: keep single-pass for stable quality
@@ -8152,6 +8152,23 @@ const getNumberedReferenceTemplate = ({raw,sourceLine}) => {
 };
 const japaneseKanaEvidence = /[\p{Script=Hiragana}\p{Script=Katakana}]/u;
 const foldJapaneseSubtitleReading = value => value.normalize('NFKC').replace(/[ァ-ヶ]/gu,char=>String.fromCharCode(char.charCodeAt(0)-0x60));
+const getJapaneseOptionalExampleParticle = text => {
+    if (!referenceExampleBullet.test(text) || !referenceLineTerminal.test(text.trimEnd())) return null;
+    // Parentheses around a single particle in a marked teaching example
+    // give an alternate spoken form. A parenthetical gloss is still text.
+    const matches = Array.from(text.matchAll(/(?<=[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])(?:（[はがをにへでともや]）|\([はがをにへでともや]\))(?=\s*[、,，\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}])/gu));
+    if (matches.length !== 1) return null;
+    const [match] = matches;
+    return {start:match.index,end:match.index+match[0].length};
+};
+const getJapaneseParticlePronunciations = tokens => tokens.flatMap(token => {
+    const base = token.surface_form;
+    if (token.pos !== '助詞' || !/^[はへを]$/u.test(base) || !token.pronunciation) return [];
+    const reading = foldJapaneseSubtitleReading(token.pronunciation);
+    if (reading !== {は:'わ',へ:'え',を:'お'}[base] || !Number.isInteger(token.word_position)) return [];
+    const start = token.word_position-1;
+    return [{base,start,end:start+base.length,reading}];
+}).sort((a,b)=>a.start-b.start);
 const japaneseDocumentFields = new WeakMap();
 // Kana or authored ruby establishes Japanese within a sentence, rather than
 // classifying a book (or an entire bilingual line) by the current audio.
@@ -8169,8 +8186,10 @@ const getJapaneseDocumentFields = document => {
                     if(item.start>=offset+start && item.end<=offset+end)
                         ruby.push({...item,start:item.start-offset,end:item.end-offset});
                 }
-                if(japaneseKanaEvidence.test(text.normalize('NFKC')) || ruby.length)
-                    fields.push({start,end,ruby});
+                if(japaneseKanaEvidence.test(text.normalize('NFKC')) || ruby.length){
+                    const omittable=getJapaneseOptionalExampleParticle(text);
+                    fields.push(omittable ? {start,end,ruby,omittable} : {start,end,ruby});
+                }
             }
         }
         while(annotations[annotation]?.start<offset+line.length)annotation++;
@@ -8288,7 +8307,8 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
     const reference=addJapaneseIterationEvidence(text,tokens.length ? buildFuriganaReadings(text,{text,projectedAnnotations:annotations,libraryAnnotations:[]},{tokenize:()=>tokens}) : annotations);
     const referenceReadings=new Map();
     const referenceAlternatives=getJapaneseDictionaryReadingAlternatives(text,tokens,reference,fold);
-    let reading=0,alternative=0;
+    const particlePronunciations=getJapaneseParticlePronunciations(tokens);
+    let reading=0,alternative=0,particle=0;
     for(const row of rows){
         const spans=referenceReadings.get(row.sourceLine) || [];
         while(reference[reading]?.start<row.end){
@@ -8302,6 +8322,12 @@ const prepareSubtitleReadingProfile = async (index,document,cues,tokenizer,sourc
             const {alternatives,...span}=referenceAlternatives[alternative++];
             if(span.start<row.at || span.end>row.end)continue;
             for(const reading of alternatives)field.alternatives.push({...span,start:span.start-row.at,end:span.end-row.at,reading});
+        }
+        if (field.omittable) field.particlePronunciations=[];
+        while (particlePronunciations[particle]?.start < row.end) {
+            const span=particlePronunciations[particle++];
+            if (field.omittable && span.start>=row.at && span.end<=row.end)
+                field.particlePronunciations.push({...span,start:span.start-row.at,end:span.end-row.at});
         }
         referenceReadings.set(row.sourceLine,spans);
     }
@@ -8490,9 +8516,24 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
                 if(shortReading && rawSurface.length<4 &&
                     !(hasAttachedRuby && japaneseKanaEvidence.test(raw)))continue;
                 cuePaths ||= buildSubtitleReadingPaths(raw,profile.cueReadingPaths?.get(raw) || profile.cueReadings.get(raw) || [],profile.fold);
-                span.paths ||= buildSubtitleReadingPaths(part,[...(readings || []),...(span.field.alternatives || [])],profile.fold);
-                if(!shareSubtitleReadingPath(cuePaths,span.paths))continue;
-                candidates.push({ranges:getRanges(start,end),cost:0,completeSpan:true});
+                const phonetic=[...(readings || []),...(span.field.alternatives || [])];
+                span.paths ||= buildSubtitleReadingPaths(part,phonetic,profile.fold);
+                let spokenVariant;
+                if (!shareSubtitleReadingPath(cuePaths,span.paths)) {
+                    const optional=span.field.omittable;
+                    if (!optional || rawSurface.length<8) continue;
+                    const head=part.slice(0,optional.start),tail=part.slice(optional.end);
+                    spokenVariant=(head+tail).replace(referenceExampleBullet,'').trim();
+                    const difference=getSubtitleSpanDifferences(raw,spokenVariant,{atomicUnits:true});
+                    if (!difference || difference.agreement<.75 || difference.edits.length>2 ||
+                        !haveSameSubtitleNumberKeys(rawSurface,normalizeSubtitleUnicode(spokenVariant).key)) continue;
+                    // Mask the optional notation for comparison so every
+                    // reading still points to its original source offsets.
+                    span.omittedPaths ||= buildSubtitleReadingPaths(head+' '.repeat(optional.end-optional.start)+tail,
+                        [...phonetic,...(span.field.particlePronunciations || [])],profile.fold);
+                    if (!shareSubtitleReadingPath(cuePaths,span.omittedPaths)) continue;
+                }
+                candidates.push({ranges:getRanges(start,end),cost:0,completeSpan:true,spokenVariant});
                 if(candidates.length>128)return {reason:'ambiguous',candidateCount:candidates.length,candidates,candidatesTruncated:true};
             }
         }
@@ -8648,7 +8689,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
         if(!shortReading && best.length>1 && sourceLine>=0){const local=best.filter(item=>item.ranges.some(range=>Math.abs(range.sourceLine-sourceLine)<=4));if(local.length===1)best=local;}
         if(best.length!==1)return best.length?{reason:'ambiguous',candidateCount:best.length,candidates:best}:{reason:'no_unicode_alignment'};
         const selected=best[0];
-        const reference=cleanSubtitleMarkdown(getSubtitleReferenceSentenceText(selected.ranges,lineTexts));
+        const reference=cleanSubtitleMarkdown(selected.spokenVariant ?? getSubtitleReferenceSentenceText(selected.ranges,lineTexts));
         if(profile) {
             const differences=getSubtitleSpanDifferences(raw,reference);
             // Weak spelling agreement across several reference lines needs a
@@ -8659,6 +8700,7 @@ const createUnicodeSubtitleReferenceResolver = searchIndex => {
             if(!differences || (differences.agreement<0.65 && !completeSpeech))return {reason:'insufficient_reading_context'};
             const reviewDifferences=differences.edits.map(edit=>({side:'difference',text:`${edit.from || '缺字'} → ${edit.to || '刪除'}`,signature:JSON.stringify(['reading-context',selected.ranges,edit]),edit}));
             return {text:raw,aligned:true,trusted:!reviewDifferences.length,changed:false,edits:[],ranges:selected.ranges,referenceText:reference,
+                ...(selected.spokenVariant ? {referenceSpokenVariant:true} : {}),
                 alignmentMethod:'reading_context',readingEvidence:profile.referenceFields && queryLength>=12 && selected.completeSpan && selected.cost===0 && selected.ranges.length===1
                     ? 'whole_field' : null,reviewDifferences,boundaryOmissions:[]};
         }
@@ -9494,7 +9536,7 @@ const createSubtitleReferenceResolver = searchIndex => {
     };
     let selectCompleteReference;
     const completeReference = projection => {
-        if(['numbered_template','context_between_cues'].includes(projection?.alignmentMethod))
+        if(projection?.referenceSpokenVariant || ['numbered_template','context_between_cues'].includes(projection?.alignmentMethod))
             return {text:projection.referenceText,ranges:projection.ranges,fullyCovered:true,before:'',after:''};
         selectCompleteReference ||= createCompleteSubtitleReferenceSelector(searchIndex?.entries || []);
         return selectCompleteReference(projection);

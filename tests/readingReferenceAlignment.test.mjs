@@ -30,6 +30,53 @@ for(const file of ['yuban-original.jsx','語伴20260713.1-codex.js']) {
   const profile=await api.prepareSubtitleReadingProfile(index,document,[cue],tokenizer);
   return {document,index,cue,profile,resolver:api.createSubtitleReferenceResolver({...index,readingProfile:profile})};
  };
+ test('an optional textbook particle can be silent while a homophone remains reviewable: '+file,async()=>{
+  const row='◆ ｜夏休《なつやす》みの｜間《あいだ》（は）、｜塾《じゅく》へ｜通《かよ》った。暑假期间我上了补习班。❶';
+  const raw='夏休みの間熟え通った。',spoken='夏休みの間、塾へ通った。';
+  const {index,resolver,document}=await setup(row,raw);
+  const cue=Object.freeze({text:raw,start:77.62,end:81.042});
+  for(const completeMode of [false,true]){
+   const timeline=practiceTimeline([cue],index,[cue],completeMode);
+   assert.equal(timeline[0],cue);
+   const result=resolver.resolveInTimeline(timeline,0);
+   assert.equal(result.raw,raw);
+   assert.equal(result.referenceText,spoken);
+   assert.equal(result.trusted,false);
+   assert.equal(result.ranges[0].text,'夏休みの間（は）、塾へ通った');
+   assert.equal(document.text.split('\n')[1].slice(result.ranges[0].start,result.ranges[0].end),result.ranges[0].text);
+   assert.deepEqual(Array.from(result.reviewDifferences,({edit})=>[edit.from,edit.to]),[['熟え','塾へ']]);
+   const reference=completeMode?resolver.completeReference(result):null;
+   if(completeMode)assert.equal(reference.fullyCovered,true);
+   const originals=new Set(result.reviewDifferences.map(item=>item.signature));
+   for(const blankMode of [false,true]){
+    const present=(originals)=>{
+     const choices={originals,rawProjection:result};
+     const projection=api.applySubtitleReferencePreference(result,null,originals);
+     const reading=blankMode?null:api.buildCompleteSubtitleReading(projection,reference,choices);
+     return api.selectSubtitleDisplay({cue,projection,reference,reading,completeMode,correctionEnabled:true,blankMode,choices});
+    };
+    const display=present();
+    assert.equal(display.text,spoken);
+    assert.equal(present(originals).text,raw);
+    if(blankMode){
+     const typed=practice.buildSubtitlePracticeDualTokens(display.text,'ja',[],display.correction).find(token=>token.originalText==='熟え');
+     assert.equal(typed?.correctedText,'塾へ');
+     for(const answer of ['熟え','塾へ'])
+      assert.equal(practice.isSubtitlePracticeAnswerCorrect(typed,practice.updateSubtitlePracticeAnswer(typed,null,0,answer)),true);
+    }
+   }
+  }
+  for(const [reference,caption] of [
+   [row.replace('◆ ',''),raw],
+   [row.replace('（は）','（長い説明）'),raw],
+   [row+'\n'+row,raw],
+   [row.replace('夏休《なつやす》みの','３日間の'),raw],
+   [row,'夏休みの間駅え通った。'],
+  ]){
+   const other=await setup(reference,caption);
+   assert.equal(other.resolver.resolve(other.cue).referenceSpokenVariant,undefined);
+  }
+ });
  const exampleContext=[
   '夫婦の間がうまくいっていない','経営者と労働者の間を調定する','若い人の間で流行している'
  ];
